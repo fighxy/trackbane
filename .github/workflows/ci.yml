@@ -45,7 +45,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "0.3.2"
+          $version = "0.3.3"
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -104,11 +104,15 @@ jobs:
             dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
           generate_release_notes: true
           body: |
-            Trackbane ${{ github.ref_name }} — блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил (0.3.2: явная запись штатного завершения в лог; 0.3.1: `yastatic.net` исключён в профиле balanced, чтобы не ломать сайты с Yandex CDN).
+            Trackbane ${{ github.ref_name }} — блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил (0.3.3: добавлен `apptracer.ru`; 0.3.2: явная запись штатного завершения в лог; 0.3.1: `yastatic.net` исключён в профиле balanced).
 
             Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64, UAC-запрос при запуске приложения).
             Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: convert/check/dns-probe/tun),
             `wintun.dll`, предсобранная база `data/trackerdb.bin`, лицензии.
+
+            Что нового в 0.3.3:
+            - в список российских трекеров и счётчиков добавлен `apptracer.ru` (Tracer от VK — SDK сбора ошибок, профилирования и телеметрии мобильных приложений; эндпоинт `sdk-api.apptracer.ru`, 109 правил);
+            - в эвристики добавлен маркер `apptracer`, чтобы неизвестные поддомены и новые эндпоинты Tracer попадали в очередь «Аналитики».
 
             Что нового в 0.3.2:
             - в лог добавлена строка `application shutting down (window closed, installer Restart Manager, or OS session end)` перед штатной остановкой защиты — теперь видно, что приложение закрыто установщиком обновления / окном / завершением сеанса, а не упало;
@@ -122,7 +126,7 @@ jobs:
               Application Insights (`dc/in.applicationinsights.*`), Office-телеметрия (`nexus.officeapps.live.com`,
               `*-telemetry.officeapps.live.com`) и др. Не затрагивает Центр обновления Windows, активацию,
               вход в учётную запись, Store, NCSI и Defender/SmartScreen; переключается в «Настройках» и «Аналитике»;
-            - встроенный список популярных российских трекеров, счётчиков и adtech (108 правил, включён по умолчанию):
+            - встроенный список популярных российских трекеров, счётчиков и adtech (109 правил, включён по умолчанию):
               Яндекс Метрика/AppMetrica/Директ/AdFox/AdExchange (`mc.yandex.ru/.com`, `appmetrica.yandex.*`,
               `metrika.yandex.*`, `yandexmetrica.*`, `yabs`, `adfox.yandex.ru`, `clck.yandex.*`), счётчики Mail.ru
               (`top.mail.ru`, `top-fwz1.mail.ru`, `counter/rating/analytics/trk.mail.ru`), VK Ads/Pixel/MyTarget/MyTracker

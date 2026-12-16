@@ -644,6 +644,7 @@ mod tests {
             "top-fwz1.mail.ru",
             "ads.vk.com",
             "vk-analytics.com",
+            "sdk-api.apptracer.ru",
             "target.my.com",
             "mytracker.ru",
             "counter.yadro.ru",

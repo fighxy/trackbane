@@ -30,6 +30,7 @@ const STRONG_MARKERS: &[(&str, &str)] = &[
     ("metrika", "metrika"),
     ("metrica", "metrika"),
     ("mytracker", "mytracker"),
+    ("apptracer", "apptracer"),
     ("mytarget", "mytarget"),
     ("mediascope", "mediascope"),
     ("adfox", "adfox"),
@@ -270,6 +271,9 @@ mod tests {
 
         let vendor = assess_host("api.hotjar.com").expect("vendor name must be flagged");
         assert!(vendor.signals.iter().any(|s| s == "hotjar"));
+
+        let apptracer = assess_host("sdk-api.apptracer.ru").expect("apptracer SDK must be flagged");
+        assert!(apptracer.signals.iter().any(|s| s == "apptracer"));
     }
 
     #[test]

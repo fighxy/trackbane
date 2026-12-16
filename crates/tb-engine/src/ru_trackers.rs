@@ -74,6 +74,8 @@ pub const RU_TRACKER_RULES: &[&str] = &[
     "adapi.vk.com",
     "ads-api.vk.com",
     "vk-analytics.com",
+    // Tracer (VK) — SDK сбора ошибок, профилирования и телеметрии мобильных приложений.
+    "apptracer.ru",
     // Russian web counters and ratings.
     "counter.yadro.ru",
     "hotlog.ru",
@@ -167,6 +169,10 @@ mod tests {
         );
         assert_eq!(ru_tracker_match("sub.top.mail.ru"), Some("top.mail.ru"));
         assert_eq!(ru_tracker_match("ads.vk.com"), Some("ads.vk.com"));
+        assert_eq!(
+            ru_tracker_match("sdk-api.apptracer.ru"),
+            Some("apptracer.ru")
+        );
         assert_eq!(ru_tracker_match("target.my.com"), Some("target.my.com"));
         assert_eq!(
             ru_tracker_match("counter.yadro.ru"),

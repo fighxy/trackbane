@@ -9,12 +9,12 @@
 > сборки — в [Releases](https://github.com/fighxy/trackbane/releases). Сетевые проверки
 > DNS-резолверов на машине разработки выполнялись (см. раздел «DNS»).
 
-## Статус (v0.3.2)
+## Статус (v0.3.3)
 
 | Crate | Назначение |
 |---|---|
 | `crates/tb-data` | Схема `trackerdb.json`, компиляция в компактный артефакт `TBN1` (postcard), суффиксный поиск доменов (label-aware, от самых специфичных к родительским), метаданные паттернов/категорий/организаций |
-| `crates/tb-engine` | Политики `balanced` / `strict`, вердикты по хосту (DNS/SNI) и по URL (adblock-фильтры через `adblock` 0.13.7), объяснение причины (`MatchDetails`, `SkipReason`); встроенные списки телеметрии Windows/Office (44 правила) и российских трекеров/счётчиков (108 правил), эвристики подозрительных запросов (`heuristics`), пользовательские правила (`CustomRules`) |
+| `crates/tb-engine` | Политики `balanced` / `strict`, вердикты по хосту (DNS/SNI) и по URL (adblock-фильтры через `adblock` 0.13.7), объяснение причины (`MatchDetails`, `SkipReason`); встроенные списки телеметрии Windows/Office (44 правила) и российских трекеров/счётчиков (109 правил), эвристики подозрительных запросов (`heuristics`), пользовательские правила (`CustomRules`) |
 | `crates/tb-activity` | Журнал активности: агрегация «процесс → адреса», счётчики blocked/allowed, детали адреса, кольцевой буфер последних событий, снапшоты для UI |
 | `crates/tb-net` | LAN-safe DNS-фильтрующий прокси (UDP + TCP, `hickory-proto`), каталог резолверов + проверка + выбор для UI, **TUN/SNI-прокси** (`tun`, `tun_win`, `sniff`, `sni`: Wintun + netstack-smoltcp, SNI/HTTP Host sniffing, NAT для UDP, атрибуция процесса), Windows-хелперы: системный DNS (поиск/назначение/сброс), TCP-соединение → PID → процесс |
 | `crates/tb-cli` | Бинарь `trackbane`: `convert`, `stats`, `check`, `dns-probe`, `tun` |
@@ -128,8 +128,10 @@ DNS-прокси также привязывает upstream-сокеты к фи
 `vk-analytics.com`, `appmetrica.yandex.ru`, `yandexmetrica.com`, `metrika.yandex.ru`,
 `yabs.yandex.ru`, `matchid.adfox.yandex.ru`, `target.my.com`, `mytracker.*`, `counter.yadro.ru`,
 `counter.rambler.ru`, `mediascope.net`, `soloway.ru`, `rutarget.com`, `getintent.com`,
-`calltouch.ru`, `roistat.com`, `carrotquest.ru` и др. Для них добавлен встроенный список
-`tb-engine::ru_trackers` из 108 правил (по умолчанию включён, отдельный переключатель).
+`calltouch.ru`, `roistat.com`, `carrotquest.ru`, `apptracer.ru` (Tracer от VK — SDK сбора ошибок,
+профилирования и телеметрии мобильных приложений, эндпоинт `sdk-api.apptracer.ru`) и др. Для них
+добавлен встроенный список `tb-engine::ru_trackers` из 109 правил (по умолчанию включён, отдельный
+переключатель).
 Список не блокирует порталы и CDN (`yandex.ru`, `vk.com`, `mail.ru`, `ok.ru`, `yastatic.net`,
 `userapi.com`, `imgsmail.ru` и т.п.). В профиле `balanced` также исключён `yastatic.net`
 (Yandex CDN с картами, капчей и кнопками «Поделиться»), который Ghostery относит к паттерну
