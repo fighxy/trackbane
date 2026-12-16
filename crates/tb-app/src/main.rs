@@ -165,12 +165,6 @@ fn relaunch_elevated() -> bool {
     let verb = wide("runas");
     let file = wide(&exe.to_string_lossy());
     let parameters = wide(&params_line);
-    let exe_wide: Vec<u16> = exe
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let _ = exe_wide;
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
