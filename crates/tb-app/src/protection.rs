@@ -6,7 +6,7 @@
 //! servers and removes the TUN routes. A small backup file allows restoring DNS after a hard
 //! crash on the next start ([`recover_stale_dns`]).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -439,6 +439,8 @@ async fn try_start_tun(
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     #[test]

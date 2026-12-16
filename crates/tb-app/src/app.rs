@@ -31,9 +31,7 @@ use tb_net::windows::{
 };
 use tokio::sync::mpsc;
 
-use crate::protection::{
-    Protection, ProtectionMode, StartParams, recover_stale_dns, start_protection,
-};
+use crate::protection::{Protection, StartParams, recover_stale_dns, start_protection};
 
 const BG: u32 = 0x0f1522;
 const BG_SIDEBAR: u32 = 0x0b101b;
