@@ -1,11 +1,15 @@
 //! Trackbane desktop UI (GPUI + gpui-kit).
 //!
 //! Screens: Dashboard, Processes (per-process blocked/allowed counters + address details),
-//! Activity (recent events), DNS (select / probe / assign resolvers), Settings (policy).
-//! Data comes from the in-memory `ActivityStore` (seeded with synthetic events through the real
-//! engine) and from real OS DNS state via `tb-net`.
+//! Activity (live events), DNS (select / probe / assign resolvers), Settings (policy).
+//!
+//! The "Включить защиту" button starts real protection: the DNS filtering proxy on
+//! 127.0.0.1:53 with the system DNS switched to it, plus TUN/SNI filtering when Wintun and
+//! Administrator rights allow it. Live events from both proxies are recorded into the
+//! in-memory activity store and shown on the Dashboard / Processes / Activity screens.
 
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +18,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tb_activity::{ActivityStore, AddressSummary, ProcessSummary, RequestRecord};
+use tb_activity::{ActivityStore, AddressSummary, ProcessSummary, RequestEvent, RequestRecord};
 use tb_data::Database;
 use tb_engine::{Action, Engine, MatchReason, Policy, SkipReason, TrackerInfo};
 use tb_net::upstreams::{
@@ -24,6 +28,11 @@ use tb_net::upstreams::{
 use tb_net::windows::{
     NetworkAdapter, assign_system_dns, discover_adapters, discover_system_dns, primary_adapter,
     reset_system_dns,
+};
+use tokio::sync::mpsc;
+
+use crate::protection::{
+    Protection, ProtectionMode, StartParams, recover_stale_dns, start_protection,
 };
 
 const BG: u32 = 0x0f1522;
@@ -36,6 +45,8 @@ const MUTED: u32 = 0x8fa0b8;
 const ACCENT: u32 = 0x5b9bff;
 const BLOCK: u32 = 0xff6b7a;
 const ALLOW: u32 = 0x3ecf8e;
+const WARN: u32 = 0xf5b942;
+const HISTORY_CAPACITY: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -54,11 +65,19 @@ struct ProbeSummary {
 pub struct AppView {
     db: Arc<Database>,
     policy: Policy,
+    engine: Arc<Engine>,
     runtime: tokio::runtime::Handle,
     store: ActivityStore,
     section: Section,
     selected_process: Option<(String, u32)>,
     activity_only_blocked: bool,
+
+    // Protection
+    protection: Option<Protection>,
+    protection_busy: bool,
+    status_message: Option<String>,
+    wintun_dll: Option<PathBuf>,
+    allow_tun: bool,
 
     // DNS screen
     system_dns: Vec<IpAddr>,
@@ -68,7 +87,6 @@ pub struct AppView {
     catalog: ResolverCatalog,
     probes: Vec<ResolverProbe>,
     dns_busy: bool,
-    dns_message: Option<String>,
     custom_dns_input: Entity<InputState>,
 
     db_status: String,
@@ -81,14 +99,14 @@ impl AppView {
         db: Arc<Database>,
         db_status: String,
         runtime: tokio::runtime::Handle,
+        wintun_dll: Option<PathBuf>,
+        allow_tun: bool,
     ) -> Self {
         let policy = Policy::balanced();
-        let engine = Engine::new(Arc::clone(&db), policy.clone());
-        let store = crate::demo::seed_demo(&engine);
-        let selected_process = store
-            .processes()
-            .first()
-            .map(|process| (process.name.clone(), process.pid));
+        let engine = Arc::new(Engine::new(Arc::clone(&db), policy.clone()));
+
+        // If a previous run crashed while DNS pointed to 127.0.0.1, restore it first.
+        let status_message = recover_stale_dns();
 
         let system_dns = discover_system_dns();
         let adapters = discover_adapters();
@@ -101,11 +119,17 @@ impl AppView {
         Self {
             db,
             policy,
+            engine,
             runtime,
-            store,
+            store: ActivityStore::new(HISTORY_CAPACITY),
             section: Section::Dashboard,
-            selected_process,
+            selected_process: None,
             activity_only_blocked: false,
+            protection: None,
+            protection_busy: false,
+            status_message,
+            wintun_dll,
+            allow_tun,
             system_dns,
             adapters,
             primary_adapter,
@@ -113,7 +137,6 @@ impl AppView {
             catalog,
             probes: Vec::new(),
             dns_busy: false,
-            dns_message: None,
             custom_dns_input,
             db_status,
         }
@@ -126,14 +149,193 @@ impl AppView {
         self.catalog = self.selection.catalog(&self.system_dns);
     }
 
-    fn rebuild_after_policy(&mut self) {
-        let engine = Engine::new(Arc::clone(&self.db), self.policy.clone());
-        let store = crate::demo::seed_demo(&engine);
-        self.selected_process = store
-            .processes()
-            .first()
-            .map(|process| (process.name.clone(), process.pid));
-        self.store = store;
+    fn protection_active(&self) -> bool {
+        self.protection.is_some()
+    }
+
+    fn rebuild_after_policy(&mut self, cx: &mut Context<Self>) {
+        self.engine = Arc::new(Engine::new(Arc::clone(&self.db), self.policy.clone()));
+        if self.protection.is_some() {
+            // Restart protection so the running proxies use the updated engine.
+            self.stop_protection(cx, true);
+        }
+    }
+
+    fn clear_history(&mut self, cx: &mut Context<Self>) {
+        self.store = ActivityStore::new(HISTORY_CAPACITY);
+        self.selected_process = None;
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------ Protection
+
+    fn toggle_protection(&mut self, cx: &mut Context<Self>) {
+        if self.protection_busy {
+            return;
+        }
+        if self.protection.is_some() {
+            self.stop_protection(cx, false);
+        } else {
+            self.start_protection(cx);
+        }
+    }
+
+    fn start_protection(&mut self, cx: &mut Context<Self>) {
+        if self.protection_busy || self.protection.is_some() {
+            return;
+        }
+        self.refresh_system_network();
+        let upstreams = self.selection.upstreams(&self.system_dns);
+        if upstreams.is_empty() {
+            self.status_message = Some(
+                "Не выбрано ни одного DNS-резолвера: включите резолвер или fallback на вкладке DNS"
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(adapter) = self.primary_adapter.clone() else {
+            self.status_message = Some("Не найден активный сетевой адаптер".to_owned());
+            cx.notify();
+            return;
+        };
+        if adapter.dns_servers.iter().any(|ip| ip.is_loopback()) {
+            self.status_message = Some(
+                "DNS адаптера уже указывает на loopback (127.0.0.1). Сбросьте DNS на DHCP на вкладке DNS и повторите."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+
+        self.protection_busy = true;
+        self.status_message = None;
+        cx.notify();
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<RequestEvent>();
+
+        // Live events listener: batches events and stores them into the activity store.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Some(first) = events_rx.recv().await else {
+                    break;
+                };
+                let mut batch = vec![first];
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                while let Ok(event) = events_rx.try_recv() {
+                    batch.push(event);
+                }
+                if this
+                    .update(cx, |view, cx| {
+                        for event in batch {
+                            view.store.record(event);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let runtime = self.runtime.clone();
+        let engine = Arc::clone(&self.engine);
+        let wintun_dll = self.wintun_dll.clone();
+        let allow_tun = self.allow_tun;
+
+        cx.spawn(async move |this, cx| {
+            let params = StartParams {
+                engine,
+                upstreams,
+                adapter,
+                events: events_tx,
+                wintun_dll,
+                allow_tun,
+                block_quic: true,
+            };
+            let result = runtime
+                .spawn(async move { start_protection(params).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.protection_busy = false;
+                match result {
+                    Ok(Ok(protection)) => {
+                        view.protection = Some(protection);
+                        view.status_message = None;
+                        view.refresh_system_network();
+                    }
+                    Ok(Err(err)) => {
+                        view.status_message = Some(err);
+                        view.refresh_system_network();
+                    }
+                    Err(err) => {
+                        view.status_message = Some(format!("Ошибка фоновой задачи: {err}"));
+                        view.refresh_system_network();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stop_protection(&mut self, cx: &mut Context<Self>, restart: bool) {
+        let Some(protection) = self.protection.take() else {
+            return;
+        };
+        self.protection_busy = true;
+        cx.notify();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = runtime.spawn_blocking(move || drop(protection)).await;
+            let _ = this.update(cx, |view, cx| {
+                view.protection_busy = false;
+                view.refresh_system_network();
+                view.status_message = Some("Защита выключена, DNS восстановлен".to_owned());
+                if restart {
+                    view.start_protection(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn protection_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (label, bg, border, text_color) = if self.protection_busy {
+            ("Выполняется...", PANEL_2, BORDER, MUTED)
+        } else if self.protection.is_some() {
+            ("Выключить защиту", 0x4a1f28, BLOCK, TEXT)
+        } else {
+            ("Включить защиту", 0x1e3a66, ACCENT, TEXT)
+        };
+        let enabled = !self.protection_busy;
+        div()
+            .id("protection-toggle")
+            .px_4()
+            .py_2()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .text_color(rgb(text_color))
+            .text_sm()
+            .font_semibold()
+            .flex_none()
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x2a3a58)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.toggle_protection(cx);
+                        cx.notify();
+                    }))
+            })
+            .child(label)
+            .into_any_element()
     }
 
     // ------------------------------------------------------------------ DNS actions
@@ -185,7 +387,7 @@ impl AppView {
             return;
         }
         self.dns_busy = true;
-        self.dns_message = None;
+        self.status_message = None;
         cx.notify();
 
         let runtime = self.runtime.clone();
@@ -213,14 +415,14 @@ impl AppView {
                         } else {
                             view.probes.clear();
                         }
-                        view.dns_message = Some(format!(
+                        view.status_message = Some(format!(
                             "Проверка завершена: адресов проверено — {}",
                             probes.len()
                         ));
                         view.probes.extend(probes);
                     }
                     Err(err) => {
-                        view.dns_message = Some(format!("Ошибка проверки: {err}"));
+                        view.status_message = Some(format!("Ошибка проверки: {err}"));
                     }
                 }
                 cx.notify();
@@ -230,18 +432,24 @@ impl AppView {
     }
 
     fn assign_direct(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.protection_active() {
+            self.status_message =
+                Some("Защита активна: сначала выключите её, чтобы вручную менять DNS".to_owned());
+            cx.notify();
+            return;
+        }
         let Some(entry) = self.catalog.find(id).cloned() else {
-            self.dns_message = Some("Резолвер не найден".to_owned());
+            self.status_message = Some("Резолвер не найден".to_owned());
             cx.notify();
             return;
         };
         if entry.addresses.is_empty() {
-            self.dns_message = Some(format!("У резолвера «{}» нет адресов", entry.name));
+            self.status_message = Some(format!("У резолвера «{}» нет адресов", entry.name));
             cx.notify();
             return;
         }
         let Some(adapter) = self.primary_adapter.clone() else {
-            self.dns_message = Some("Не найден активный сетевой адаптер".to_owned());
+            self.status_message = Some("Не найден активный сетевой адаптер".to_owned());
             cx.notify();
             return;
         };
@@ -256,8 +464,11 @@ impl AppView {
     }
 
     fn assign_loopback(&mut self, cx: &mut Context<Self>) {
+        if self.protection_active() {
+            return;
+        }
         let Some(adapter) = self.primary_adapter.clone() else {
-            self.dns_message = Some("Не найден активный сетевой адаптер".to_owned());
+            self.status_message = Some("Не найден активный сетевой адаптер".to_owned());
             cx.notify();
             return;
         };
@@ -272,8 +483,11 @@ impl AppView {
     }
 
     fn reset_dns(&mut self, cx: &mut Context<Self>) {
+        if self.protection_active() {
+            return;
+        }
         let Some(adapter) = self.primary_adapter.clone() else {
-            self.dns_message = Some("Не найден активный сетевой адаптер".to_owned());
+            self.status_message = Some("Не найден активный сетевой адаптер".to_owned());
             cx.notify();
             return;
         };
@@ -300,7 +514,7 @@ impl AppView {
             return;
         }
         self.dns_busy = true;
-        self.dns_message = None;
+        self.status_message = None;
         cx.notify();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
@@ -317,16 +531,16 @@ impl AppView {
                 view.dns_busy = false;
                 match result {
                     Ok(Ok(())) => {
-                        view.dns_message = Some(format!("{label} · адаптер «{adapter_name}»"));
+                        view.status_message = Some(format!("{label} · адаптер «{adapter_name}»"));
                         view.refresh_system_network();
                     }
                     Ok(Err(err)) => {
-                        view.dns_message = Some(format!(
+                        view.status_message = Some(format!(
                             "Не удалось изменить DNS (нужны права администратора): {err}"
                         ));
                     }
                     Err(err) => {
-                        view.dns_message = Some(format!("Ошибка фоновой задачи: {err}"));
+                        view.status_message = Some(format!("Ошибка фоновой задачи: {err}"));
                     }
                 }
                 cx.notify();
@@ -404,6 +618,73 @@ impl AppView {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let process_count = self.store.processes().len();
+        let (status_label, status_color) = if self.protection_busy {
+            ("Выполняется...", WARN)
+        } else if self.protection.is_some() {
+            ("Активна", ALLOW)
+        } else {
+            ("Выключена", MUTED)
+        };
+        let mode_text = self
+            .protection
+            .as_ref()
+            .map(|protection| protection.mode().label().to_owned());
+        let note_text = self
+            .protection
+            .as_ref()
+            .and_then(|protection| protection.note().map(str::to_owned));
+
+        let mut protection_card = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded(px(8.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Защита"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(badge(status_label, status_color))
+                    .when(mode_text.is_some(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(mode_text.clone().unwrap_or_default()),
+                        )
+                    }),
+            );
+        if let Some(note) = note_text {
+            protection_card =
+                protection_card.child(div().text_xs().text_color(rgb(WARN)).child(note));
+        }
+        if !self.protection_active() && !self.protection_busy {
+            protection_card = protection_card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Кнопка «Включить защиту» — на вкладке «Обзор»"),
+            );
+        }
+        protection_card = protection_card
+            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                "Заблокировано: {} · разрешено: {}",
+                self.store.total_blocked(),
+                self.store.total_allowed()
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("Процессов: {process_count}")),
+            );
+
         div()
             .flex()
             .flex_col()
@@ -433,35 +714,7 @@ impl AppView {
             .child(self.nav_item(Section::Dns, "DNS", cx))
             .child(self.nav_item(Section::Settings, "Настройки", cx))
             .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Источник данных"),
-                    )
-                    .child(div().text_sm().font_semibold().child("Демо-события"))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "Заблокировано: {} · процессов: {}",
-                        self.store.total_blocked(),
-                        process_count
-                    )))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Live-поток: TUN/SNI или DNS-прокси"),
-                    ),
-            )
+            .child(protection_card)
             .into_any_element()
     }
 
@@ -496,6 +749,65 @@ impl AppView {
 
     // ------------------------------------------------------------------ Dashboard
 
+    fn protection_status_card(&self) -> AnyElement {
+        let (badge_label, badge_color, text) = if self.protection_busy {
+            (
+                "Выполняется...",
+                WARN,
+                "Запуск или остановка защиты, подождите...".to_owned(),
+            )
+        } else if let Some(protection) = &self.protection {
+            let note = protection
+                .note()
+                .map(|note| format!(" {note}"))
+                .unwrap_or_default();
+            (
+                "Защита активна",
+                ALLOW,
+                format!(
+                    "Режим: {}. Системный DNS переключён на 127.0.0.1 (Trackbane DNS-прокси), события поступают в реальном времени.{note}",
+                    protection.mode().label()
+                ),
+            )
+        } else {
+            (
+                "Защита выключена",
+                MUTED,
+                "Нажмите «Включить защиту»: запустится DNS-фильтр (и TUN/SNI, если доступны wintun.dll и права администратора), системный DNS переключится на 127.0.0.1, а запросы начнут появляться в «Процессах» и «Активности».".to_owned(),
+            )
+        };
+
+        card()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_3()
+                    .w_full()
+                    .child(badge(badge_label, badge_color))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .flex_1()
+                            .min_w_0()
+                            .child(text),
+                    ),
+            )
+            .when(self.status_message.is_some(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(WARN))
+                        .child(self.status_message.clone().unwrap_or_default()),
+                )
+            })
+            .into_any_element()
+    }
+
     fn view_dashboard(&self, cx: &mut Context<Self>) -> AnyElement {
         let processes = self.store.processes();
         let recent = self.store.recent(8);
@@ -522,7 +834,9 @@ impl AppView {
 
         let mut top_rows: Vec<AnyElement> = Vec::new();
         if processes.is_empty() {
-            top_rows.push(muted("Пока нет данных о процессах"));
+            top_rows.push(muted(
+                "Пока нет данных. Включите защиту, чтобы увидеть реальные запросы.",
+            ));
         }
         for (index, process) in processes.iter().take(6).enumerate() {
             top_rows.push(process_row(process, index, false, cx));
@@ -530,7 +844,7 @@ impl AppView {
 
         let mut event_rows: Vec<AnyElement> = Vec::new();
         if recent.is_empty() {
-            event_rows.push(muted("Событий пока нет"));
+            event_rows.push(muted("Событий пока нет."));
         }
         for record in &recent {
             event_rows.push(event_row(record));
@@ -541,10 +855,21 @@ impl AppView {
             .flex_col()
             .gap_4()
             .w_full()
-            .child(section_header(
-                "Обзор",
-                "Сводка по заблокированным запросам и процессам",
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .w_full()
+                    .child(section_header(
+                        "Обзор",
+                        "Сводка по заблокированным запросам и процессам",
+                    ))
+                    .child(self.protection_button(cx)),
+            )
+            .child(self.protection_status_card())
             .child(stats)
             .child(
                 div()
@@ -593,7 +918,9 @@ impl AppView {
 
         let mut left_rows: Vec<AnyElement> = Vec::new();
         if processes.is_empty() {
-            left_rows.push(muted("Пока нет данных о процессах"));
+            left_rows.push(muted(
+                "Пока нет данных. Включите защиту на вкладке «Обзор».",
+            ));
         }
         for (index, process) in processes.iter().enumerate() {
             let selected = self
@@ -604,10 +931,9 @@ impl AppView {
         }
 
         let details = match &self.selected_process {
-            None => card()
-                .flex_1()
-                .min_w_0()
-                .child(muted("Выберите процесс слева")),
+            None => card().flex_1().min_w_0().child(muted(
+                "Выберите процесс слева (или включите защиту, если список пуст)",
+            )),
             Some((name, pid)) => {
                 let summary = processes
                     .iter()
@@ -629,7 +955,11 @@ impl AppView {
                             summary
                                 .and_then(|process| process.exe_path.clone())
                                 .unwrap_or_else(|| {
-                                    "путь к исполняемому файлу неизвестен".to_owned()
+                                    if *pid == 0 {
+                                        "системный DNS-резолвер: процесс не определяется".to_owned()
+                                    } else {
+                                        "путь к исполняемому файлу неизвестен".to_owned()
+                                    }
                                 }),
                         ),
                     );
@@ -691,7 +1021,7 @@ impl AppView {
     // ------------------------------------------------------------------ Activity
 
     fn view_activity(&self, cx: &mut Context<Self>) -> AnyElement {
-        let records = self.store.recent(400);
+        let records = self.store.recent(1000);
         let filter_label = if self.activity_only_blocked {
             "Фильтр: только заблокированные"
         } else {
@@ -705,7 +1035,9 @@ impl AppView {
             rows.push(event_row(record));
         }
         if rows.is_empty() {
-            rows.push(muted("Событий нет"));
+            rows.push(muted(
+                "Событий пока нет. Включите защиту на вкладке «Обзор».",
+            ));
         }
         div()
             .flex()
@@ -718,21 +1050,37 @@ impl AppView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap_4()
                     .w_full()
                     .child(section_header(
                         "Активность",
                         "Последние перехваченные запросы (новые сверху)",
                     ))
-                    .child(action_button(
-                        "activity-filter",
-                        filter_label,
-                        self.activity_only_blocked,
-                        true,
-                        cx,
-                        |this, _cx| {
-                            this.activity_only_blocked = !this.activity_only_blocked;
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(action_button(
+                                "activity-filter",
+                                filter_label,
+                                self.activity_only_blocked,
+                                true,
+                                cx,
+                                |this, _cx| {
+                                    this.activity_only_blocked = !this.activity_only_blocked;
+                                },
+                            ))
+                            .child(action_button(
+                                "activity-clear",
+                                "Очистить историю",
+                                false,
+                                true,
+                                cx,
+                                |this, cx| this.clear_history(cx),
+                            )),
+                    ),
             )
             .child(div().flex().flex_col().gap_2().w_full().children(rows))
             .into_any_element()
@@ -775,14 +1123,11 @@ impl AppView {
             rows.push(self.resolver_row(entry, cx));
         }
 
-        let probe_all_busy = self.dns_busy;
-        let mut custom_input_line: Vec<AnyElement> = Vec::new();
-        custom_input_line.push(
-            div()
-                .w(px(280.))
-                .child(Input::new(&self.custom_dns_input).cleanable(false))
-                .into_any_element(),
-        );
+        let manual_assign_enabled = !self.dns_busy && !self.protection_active();
+        let custom_input_line: AnyElement = div()
+            .w(px(280.))
+            .child(Input::new(&self.custom_dns_input).cleanable(false))
+            .into_any_element();
 
         div()
             .flex()
@@ -809,8 +1154,18 @@ impl AppView {
                         div()
                             .text_xs()
                             .text_color(rgb(TEXT))
-                            .child(format!("Upstream-порядок Trackbane DNS: {upstream_text}")),
+                            .child(format!(
+                                "Upstream-порядок Trackbane DNS: {upstream_text}"
+                            )),
                     )
+                    .when(self.protection_active(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(ACCENT))
+                                .child("Защита активна: системный DNS управляется Trackbane (127.0.0.1), прямые операции с DNS недоступны. Изменение выбора upstream применится после перезапуска защиты."),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -821,7 +1176,7 @@ impl AppView {
                                 "dns-probe-all",
                                 "Проверить все",
                                 true,
-                                !probe_all_busy,
+                                !self.dns_busy,
                                 cx,
                                 |this, cx| this.start_probe(cx, None),
                             ))
@@ -829,7 +1184,7 @@ impl AppView {
                                 "dns-assign-loopback",
                                 "Назначить Trackbane DNS (127.0.0.1)",
                                 false,
-                                !self.dns_busy,
+                                manual_assign_enabled,
                                 cx,
                                 |this, cx| this.assign_loopback(cx),
                             ))
@@ -837,7 +1192,7 @@ impl AppView {
                                 "dns-reset",
                                 "Сбросить на DHCP",
                                 false,
-                                !self.dns_busy,
+                                manual_assign_enabled,
                                 cx,
                                 |this, cx| this.reset_dns(cx),
                             ))
@@ -850,12 +1205,12 @@ impl AppView {
                                 )
                             }),
                     )
-                    .when(self.dns_message.is_some(), |el| {
+                    .when(self.status_message.is_some(), |el| {
                         el.child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(TEXT))
-                                .child(self.dns_message.clone().unwrap_or_default()),
+                                .child(self.status_message.clone().unwrap_or_default()),
                         )
                     }),
             )
@@ -892,7 +1247,8 @@ impl AppView {
                                 true,
                                 cx,
                                 |this, _cx| {
-                                    this.selection.include_fallbacks = !this.selection.include_fallbacks;
+                                    this.selection.include_fallbacks =
+                                        !this.selection.include_fallbacks;
                                 },
                             )),
                     )
@@ -915,7 +1271,7 @@ impl AppView {
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .children(custom_input_line)
+                            .child(custom_input_line)
                             .child(action_button(
                                 "dns-add-custom",
                                 "Добавить",
@@ -924,10 +1280,11 @@ impl AppView {
                                 cx,
                                 |this, cx| {
                                     let value = this.custom_dns_input.read(cx).value().to_string();
-                                    match this.add_custom(&value) {
-                                        Ok(message) => this.dns_message = Some(message),
-                                        Err(message) => this.dns_message = Some(message),
-                                    }
+                                    let message = match this.add_custom(&value) {
+                                        Ok(message) => message,
+                                        Err(message) => message,
+                                    };
+                                    this.status_message = Some(message);
                                     cx.notify();
                                 },
                             )),
@@ -978,7 +1335,7 @@ impl AppView {
             SharedString::from(format!("assign-{}", entry.id)),
             "Назначить",
             false,
-            !self.dns_busy && !entry.addresses.is_empty(),
+            !self.dns_busy && !self.protection_active() && !entry.addresses.is_empty(),
             cx,
             move |this, cx| this.assign_direct(&assign_id, cx),
         ));
@@ -1114,6 +1471,7 @@ impl AppView {
             let key = category.key.clone();
             let enabled = self.policy.is_category_blocked(&category.key);
             let handler_key = category.key.clone();
+            let title = category_title_ru(&category.key, &category.name);
             category_rows.push(
                 div()
                     .id(SharedString::from(format!("cat-{}", category.key)))
@@ -1136,7 +1494,7 @@ impl AppView {
                         } else {
                             this.policy.block_category(&handler_key);
                         }
-                        this.rebuild_after_policy();
+                        this.rebuild_after_policy(cx);
                         cx.notify();
                     }))
                     .child(badge(
@@ -1153,7 +1511,7 @@ impl AppView {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().font_semibold().child(category.name.clone()))
+                            .child(div().text_sm().font_semibold().child(title))
                             .child(
                                 div()
                                     .text_xs()
@@ -1196,9 +1554,9 @@ impl AppView {
                                 true,
                                 true,
                                 cx,
-                                |this, _cx| {
+                                |this, cx| {
                                     this.policy = Policy::balanced();
-                                    this.rebuild_after_policy();
+                                    this.rebuild_after_policy(cx);
                                 },
                             ))
                             .child(action_button(
@@ -1207,9 +1565,9 @@ impl AppView {
                                 false,
                                 true,
                                 cx,
-                                |this, _cx| {
+                                |this, cx| {
                                     this.policy = Policy::strict();
-                                    this.rebuild_after_policy();
+                                    this.rebuild_after_policy(cx);
                                 },
                             )),
                     ),
@@ -1223,7 +1581,7 @@ impl AppView {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("Клик по строке включает или выключает блокировку категории; демо-данные пересчитываются движком."),
+                            .child("Клик по строке включает или выключает блокировку категории. Изменения применяются к движку сразу; если защита активна, она перезапускается с новой политикой."),
                     )
                     .child(
                         div()
@@ -1243,11 +1601,23 @@ impl AppView {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("Trackbane MVP: данные — Ghostery Tracker Database (CC-BY-NC-SA-4.0). Live-перехват: `trackbane.tun` (TUN/SNI) и `trackbane.dns` (DNS-прокси); в этом окне показаны демо-события и реальное состояние DNS Windows."),
+                            .child("Trackbane MVP: данные — Ghostery Tracker Database (CC-BY-NC-SA-4.0). Защита: DNS-фильтрующий прокси на 127.0.0.1:53 и (при наличии wintun.dll и прав администратора) TUN/SNI-прокси с атрибуцией процессов. При выходе или аварийном завершении DNS восстанавливается автоматически."),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(self.db_status.clone())),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(self.db_status.clone()),
+                    ),
             )
             .into_any_element()
+    }
+}
+
+impl Drop for AppView {
+    fn drop(&mut self) {
+        // Protection's Drop restores DNS, removes TUN routes and stops the Wintun session.
+        self.protection.take();
     }
 }
 
@@ -1297,6 +1667,23 @@ impl Render for AppView {
 }
 
 // ---------------------------------------------------------------------- UI helpers
+
+fn category_title_ru(key: &str, fallback: &str) -> String {
+    match key {
+        "advertising" => "Реклама".to_owned(),
+        "audio_video_player" => "Аудио/видео плееры".to_owned(),
+        "consent" => "Cookie-согласия".to_owned(),
+        "customer_interaction" => "Виджеты и поддержка".to_owned(),
+        "extensions" => "Расширения".to_owned(),
+        "hosting" => "Хостинг и CDN".to_owned(),
+        "misc" => "Прочее".to_owned(),
+        "pornvertising" => "Adult-реклама".to_owned(),
+        "site_analytics" => "Аналитика сайтов".to_owned(),
+        "social_media" => "Соцсети".to_owned(),
+        "utilities" => "Утилиты".to_owned(),
+        _ => fallback.to_owned(),
+    }
+}
 
 fn card() -> Div {
     div()
@@ -1583,12 +1970,16 @@ fn event_row(record: &RequestRecord) -> AnyElement {
     if let Some(url) = &event.url {
         detail_text.push_str(&format!(" · {url}"));
     } else if let Some(port) = event.port {
-        // For SNI/DNS captures the port is the only transport detail; keep it visible.
         detail_text.push_str(&format!(" · порт {port}"));
     }
     let target = match event.port {
         Some(port) => format!("{}:{port}", event.host),
         None => event.host.clone(),
+    };
+    let process_label = if event.process.pid == 0 {
+        event.process.name.clone()
+    } else {
+        format!("{} (pid {})", event.process.name, event.process.pid)
     };
 
     div()
@@ -1617,10 +2008,7 @@ fn event_row(record: &RequestRecord) -> AnyElement {
                         .child(format_time_ms(event.timestamp_ms)),
                 )
                 .child(badge(event.action.as_str(), action_color))
-                .child(div().text_sm().font_semibold().child(format!(
-                    "{} (pid {})",
-                    event.process.name, event.process.pid
-                )))
+                .child(div().text_sm().font_semibold().child(process_label))
                 .child(div().text_xs().text_color(rgb(MUTED)).child("→"))
                 .child(div().text_sm().flex_1().min_w_0().truncate().child(target))
                 .child(badge(event.source.as_str(), ACCENT)),

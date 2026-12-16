@@ -3,7 +3,7 @@
 ;   ISCC.exe /DAppVersion=0.1.0 /DSourceDir=<abs path to dist> /DOutputDir=<abs path to dist> installer\trackbane.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 #ifndef SourceDir
@@ -29,6 +29,7 @@ DefaultGroupName=Trackbane
 DisableProgramGroupPage=yes
 OutputDir={#OutputDir}
 OutputBaseFilename=Trackbane-Setup-{#AppVersion}
+SetupIconFile=..\crates\tb-app\trackbane.ico
 Compression=lzma2/ultra
 SolidCompression=yes
 WizardStyle=modern

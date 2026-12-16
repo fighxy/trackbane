@@ -45,7 +45,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "0.1.0"
+          $version = "0.2.0"
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -104,11 +104,22 @@ jobs:
             dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
           generate_release_notes: true
           body: |
-            Trackbane ${{ github.ref_name }} — первый публичный MVP-релиз.
+            Trackbane ${{ github.ref_name }} — реальная защита вместо демо-режима.
 
-            Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64).
-            Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: check/demo/tun/dns-probe),
-            `wintun.dll`, предсобранная база `data/trackerdb.bin`.
+            Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64, UAC-запрос при запуске приложения).
+            Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: convert/check/dns-probe/tun),
+            `wintun.dll`, предсобранная база `data/trackerdb.bin`, лицензии.
 
-            Требования: Windows 10/11 x64. Для TUN/SNI-режима и смены DNS нужны права администратора.
-            Подробности и ограничения — в README репозитория.
+            Что нового в 0.2.0:
+            - кнопка «Включить защиту» / «Выключить защиту» на экране «Обзор»;
+            - реальный DNS-режим: DNS-фильтрующий прокси на 127.0.0.1:53 + переключение системного DNS
+              на выбранные upstream-резолверы; живые события в «Процессах» и «Активности»;
+            - TUN/SNI-режим (Wintun + SNI/HTTP Host sniffing + атрибуция процессов) запускается
+              автоматически вместе с защитой, если доступны wintun.dll и права администратора;
+              иначе защита работает в DNS-режиме и показывает причину;
+            - демо-режим полностью удалён; история событий, фильтр и очистка истории;
+            - автоматическое восстановление DNS при выходе и после аварийного завершения;
+            - приложение запускается с правами администратора (манифест requireAdministrator);
+            - минимальный размер окна 1040×680; простое лого/иконка приложения и установщика.
+
+            Требования: Windows 10/11 x64. Подробности и ограничения — в README репозитория.

@@ -10,6 +10,9 @@ publish.workspace = true
 name = "trackbane-ui"
 path = "src/main.rs"
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [dependencies]
 gpui-kit = "=1.0.0"
 tb-activity.workspace = true
