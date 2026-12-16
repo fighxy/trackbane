@@ -31,10 +31,10 @@ mod imp {
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GetExtendedTcpTable, IP_ADAPTER_ADDRESSES_LH, MIB_TCP6ROW_OWNER_PID,
-        MIB_TCPROW_OWNER_PID, SOCKET_ADDRESS, TCP_TABLE_OWNER_PID_ALL,
+        MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKET_ADDRESS};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,

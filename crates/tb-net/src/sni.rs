@@ -10,9 +10,9 @@
 /// - the ClientHello handshake bytes directly (starting with `0x01`).
 pub fn extract_sni(bytes: &[u8]) -> Option<String> {
     if let Some(handshake) = strip_handshake_record(bytes) {
-        return parse_client_hello(handshake).and_then(validate_sni);
+        return parse_client_hello(handshake).and_then(|name| validate_sni(&name));
     }
-    parse_client_hello(bytes).and_then(validate_sni)
+    parse_client_hello(bytes).and_then(|name| validate_sni(&name))
 }
 
 /// If `bytes` is a single TLS handshake record containing a ClientHello, return its payload.

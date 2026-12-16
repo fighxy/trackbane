@@ -304,12 +304,14 @@ impl TunProxy {
                                     let last_used_ms = Arc::new(AtomicU64::new(unix_ms()));
                                     let reply_tx = reply_tx.clone();
                                     let idle = self.inner.config.udp_idle;
+                                    let task_socket = Arc::clone(&socket);
+                                    let task_last_used = Arc::clone(&last_used_ms);
                                     recv_tasks.push(tokio::spawn(async move {
                                         let mut buf = vec![0u8; 65_535];
                                         loop {
-                                            match tokio::time::timeout(idle, socket.recv(&mut buf)).await {
+                                            match tokio::time::timeout(idle, task_socket.recv(&mut buf)).await {
                                                 Ok(Ok(len)) => {
-                                                    last_used_ms.store(unix_ms(), Ordering::Relaxed);
+                                                    task_last_used.store(unix_ms(), Ordering::Relaxed);
                                                     // Reply: source = original server, destination = client.
                                                     let message: UdpMsg =
                                                         (buf[..len].to_vec(), remote_addr, client_addr);
