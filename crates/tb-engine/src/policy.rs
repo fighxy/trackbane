@@ -88,9 +88,12 @@ pub const BALANCED_EXCLUDED_DOMAINS: &[&str] = &[
     "bing.com",
     "bing.net",
     "bing-int.com",
-    // Yandex (pattern "yandex")
+    // Yandex (pattern "yandex"): the search portal and the static CDN. `yastatic.net` serves
+    // maps, captcha, share buttons and other non-ad scripts on many Russian sites, so blocking
+    // it in the balanced profile breaks pages; tracker subdomains/domains stay blocked.
     "yandex.ru",
     "yandex.net",
+    "yastatic.net",
     // Other consumer services that trackerdb files under blocked categories
     "apple.com",
     "snapchat.com",

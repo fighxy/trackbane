@@ -45,7 +45,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "0.3.0"
+          $version = "0.3.1"
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -104,7 +104,7 @@ jobs:
             dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
           generate_release_notes: true
           body: |
-            Trackbane ${{ github.ref_name }} — блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил.
+            Trackbane ${{ github.ref_name }} — блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил (исправление 0.3.1: `yastatic.net` исключён в профиле balanced, чтобы не ломать сайты с Yandex CDN).
 
             Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64, UAC-запрос при запуске приложения).
             Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: convert/check/dns-probe/tun),

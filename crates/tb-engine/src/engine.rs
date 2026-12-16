@@ -559,6 +559,8 @@ mod tests {
         assert_eq!(engine.check_host("mc.yandex.ru").action, Action::Block);
         assert_eq!(engine.check_host("doubleclick.net").action, Action::Block);
         assert_eq!(engine.check_host("example.com").action, Action::Allow);
+        // Yandex CDN stays available in the balanced profile (excluded root/CDN domain).
+        assert_eq!(engine.check_host("yastatic.net").action, Action::Allow);
 
         // URL filter on a protected root domain still blocks:
         let click = engine.check_url("https://yandex.ru/clck/click?x=1", None, "xhr");
