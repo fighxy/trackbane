@@ -31,6 +31,7 @@ use tb_net::windows::{
 };
 use tokio::sync::mpsc;
 
+use crate::logging;
 use crate::protection::{Protection, StartParams, recover_stale_dns, start_protection};
 
 const BG: u32 = 0x0f1522;
@@ -152,6 +153,10 @@ impl AppView {
     }
 
     fn rebuild_after_policy(&mut self, cx: &mut Context<Self>) {
+        logging::info(format!(
+            "policy changed: blocked categories = {:?}",
+            self.policy.blocked_categories().collect::<Vec<_>>()
+        ));
         self.engine = Arc::new(Engine::new(Arc::clone(&self.db), self.policy.clone()));
         if self.protection.is_some() {
             // Restart protection so the running proxies use the updated engine.
@@ -262,15 +267,18 @@ impl AppView {
                 view.protection_busy = false;
                 match result {
                     Ok(Ok(protection)) => {
+                        logging::info("protection enabled from UI");
                         view.protection = Some(protection);
                         view.status_message = None;
                         view.refresh_system_network();
                     }
                     Ok(Err(err)) => {
+                        logging::error(format!("protection start failed: {err}"));
                         view.status_message = Some(err);
                         view.refresh_system_network();
                     }
                     Err(err) => {
+                        logging::error(format!("protection start task failed: {err}"));
                         view.status_message = Some(format!("Ошибка фоновой задачи: {err}"));
                         view.refresh_system_network();
                     }
@@ -294,6 +302,11 @@ impl AppView {
                 view.protection_busy = false;
                 view.refresh_system_network();
                 view.status_message = Some("Защита выключена, DNS восстановлен".to_owned());
+                logging::info(if restart {
+                    "protection stopped for restart"
+                } else {
+                    "protection disabled from UI"
+                });
                 if restart {
                     view.start_protection(cx);
                 }
@@ -529,15 +542,18 @@ impl AppView {
                 view.dns_busy = false;
                 match result {
                     Ok(Ok(())) => {
+                        logging::info(format!("DNS changed: {label} (adapter {adapter_name})"));
                         view.status_message = Some(format!("{label} · адаптер «{adapter_name}»"));
                         view.refresh_system_network();
                     }
                     Ok(Err(err)) => {
+                        logging::error(format!("DNS change failed: {err}"));
                         view.status_message = Some(format!(
                             "Не удалось изменить DNS (нужны права администратора): {err}"
                         ));
                     }
                     Err(err) => {
+                        logging::error(format!("DNS change task failed: {err}"));
                         view.status_message = Some(format!("Ошибка фоновой задачи: {err}"));
                     }
                 }
@@ -1594,6 +1610,53 @@ impl AppView {
                 card()
                     .w_full()
                     .gap_2()
+                    .child(div().text_sm().font_semibold().child("Логи"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "Файл лога: {}",
+                                logging::log_file_path()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| "недоступен".to_owned())
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(action_button(
+                                "open-log-file",
+                                "Открыть файл лога",
+                                false,
+                                true,
+                                cx,
+                                |_this, _cx| {
+                                    if let Some(path) = logging::log_file_path() {
+                                        open_in_explorer(&path);
+                                    }
+                                },
+                            ))
+                            .child(action_button(
+                                "open-log-dir",
+                                "Открыть папку логов",
+                                false,
+                                true,
+                                cx,
+                                |_this, _cx| {
+                                    if let Some(dir) = logging::log_dir() {
+                                        open_in_explorer(&dir);
+                                    }
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
                     .child(div().text_sm().font_semibold().child("О приложении"))
                     .child(
                         div()
@@ -1665,6 +1728,13 @@ impl Render for AppView {
 }
 
 // ---------------------------------------------------------------------- UI helpers
+
+fn open_in_explorer(path: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
 
 fn category_title_ru(key: &str, fallback: &str) -> String {
     match key {

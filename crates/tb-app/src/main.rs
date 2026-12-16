@@ -2,6 +2,7 @@
 
 mod app;
 mod db;
+mod logging;
 mod protection;
 
 use std::path::PathBuf;
@@ -43,14 +44,38 @@ fn main() {
         }
     }
 
+    std::panic::set_hook(Box::new(|info| {
+        logging::error(format!("panic: {info}"));
+    }));
+
+    logging::info(format!(
+        "Trackbane {} starting (elevated: {}, allow_tun: {}, wintun_dll: {}, --db: {})",
+        env!("CARGO_PKG_VERSION"),
+        is_elevated(),
+        allow_tun,
+        wintun_dll
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "auto".to_owned()),
+        db_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "auto".to_owned()),
+    ));
+
     // Administrator rights are required for switching system DNS and creating the TUN adapter.
     // The app runs without a requireAdministrator manifest (to keep the default Windows manifest);
     // instead it re-launches itself elevated via UAC when started without elevation.
-    if !elevated_flag && !is_elevated() && relaunch_elevated() {
-        return;
+    if !elevated_flag && !is_elevated() {
+        if relaunch_elevated() {
+            logging::info("re-launched with UAC elevation; exiting original process");
+            return;
+        }
+        logging::warn("running without Administrator rights (UAC cancelled or unavailable)");
     }
 
     let (db, db_status) = db::load_database(db_path.as_deref());
+    logging::info(&db_status);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -170,8 +170,8 @@ pub enum TunError {
     AdapterConfig(String),
     #[error("no IPv4 default route found on a physical adapter")]
     NoDefaultRoute,
-    #[error("failed to add route {prefix}: Win32 error {code} (run as Administrator)")]
-    RouteAdd { prefix: String, code: u32 },
+    #[error("failed to change routes: {0}")]
+    Routes(String),
     #[error("TUN mode is only implemented on Windows")]
     Unsupported,
 }
@@ -186,72 +186,97 @@ mod imp {
 
     use tokio::sync::mpsc;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        CreateIpForwardEntry, DeleteIpForwardEntry, GetIpForwardTable, MIB_IPFORWARDROW,
-        MIB_IPFORWARDTABLE,
+        GetIpForwardTable, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE,
     };
 
     use super::{DefaultRouteV4, RouteEntry, TunChannels, TunError, WintunConfig};
 
-    // MIB_IPROUTE_TYPE_DIRECT / MIB_IPROUTE_TYPE_INDIRECT / MIB_IPPROTO_NETMGMT
-    const ROUTE_TYPE_DIRECT: u32 = 3;
-    const ROUTE_TYPE_INDIRECT: u32 = 4;
-    const ROUTE_PROTO_NETMGMT: u32 = 3;
-    const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
-
-    fn make_row(entry: &RouteEntry) -> MIB_IPFORWARDROW {
-        let mut row = MIB_IPFORWARDROW::default();
-        row.dwForwardDest = u32::from_ne_bytes(entry.destination.octets());
-        row.dwForwardMask = u32::from_ne_bytes(entry.mask.octets());
-        row.dwForwardNextHop = u32::from_ne_bytes(entry.next_hop.octets());
-        row.dwForwardIfIndex = entry.if_index;
-        row.dwForwardMetric1 = entry.metric;
-        row.Anonymous1.dwForwardType = if entry.on_link {
-            ROUTE_TYPE_DIRECT
+    /// Run a PowerShell snippet with a hidden window; returns stderr/stdout text on failure.
+    fn run_powershell(script: &str) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| format!("failed to start powershell.exe: {err}"))?;
+        if output.status.success() {
+            Ok(())
         } else {
-            ROUTE_TYPE_INDIRECT
-        };
-        row.Anonymous2.dwForwardProto = ROUTE_PROTO_NETMGMT;
-        row
-    }
-
-    fn delete_route(entry: &RouteEntry) {
-        let row = make_row(entry);
-        unsafe {
-            let _ = DeleteIpForwardEntry(&row);
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            Err(if stderr.is_empty() { stdout } else { stderr })
         }
     }
 
-    /// Installed routes; deleting them happens automatically on drop.
+    fn add_script(entries: &[RouteEntry]) -> String {
+        let mut script = String::from(
+            "$ErrorActionPreference = 'Stop'; Import-Module NetTCPIP -ErrorAction SilentlyContinue; ",
+        );
+        for entry in entries {
+            let prefix = entry.prefix();
+            if entry.on_link {
+                script.push_str(&format!(
+                    "New-NetRoute -DestinationPrefix '{prefix}' -InterfaceIndex {} -RouteMetric {} -PolicyStore ActiveStore | Out-Null; ",
+                    entry.if_index, entry.metric
+                ));
+            } else {
+                script.push_str(&format!(
+                    "New-NetRoute -DestinationPrefix '{prefix}' -InterfaceIndex {} -NextHop '{}' -RouteMetric {} -PolicyStore ActiveStore | Out-Null; ",
+                    entry.if_index, entry.next_hop, entry.metric
+                ));
+            }
+        }
+        script
+    }
+
+    fn remove_script(entries: &[RouteEntry]) -> String {
+        let mut script = String::from(
+            "$ErrorActionPreference = 'SilentlyContinue'; Import-Module NetTCPIP -ErrorAction SilentlyContinue; ",
+        );
+        for entry in entries {
+            script.push_str(&format!(
+                "Remove-NetRoute -DestinationPrefix '{}' -InterfaceIndex {} -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; ",
+                entry.prefix(),
+                entry.if_index
+            ));
+        }
+        script
+    }
+
+    /// Installed routes; removing them happens automatically on drop.
     pub struct RouteGuard {
         entries: Vec<RouteEntry>,
     }
 
     impl Drop for RouteGuard {
         fn drop(&mut self) {
-            for entry in &self.entries {
-                delete_route(entry);
+            if !self.entries.is_empty() {
+                let _ = run_powershell(&remove_script(&self.entries));
             }
         }
     }
 
-    /// Add routes from the plan. On any failure the already added routes are rolled back.
+    /// Add routes from the plan via `New-NetRoute -PolicyStore ActiveStore` (modern routing API;
+    /// the legacy `CreateIpForwardEntry` rejects split-default routes such as `0.0.0.0/1` with
+    /// ERROR_BAD_ARGUMENTS). On failure the partially added routes are rolled back.
     pub fn apply_routes(entries: Vec<RouteEntry>) -> Result<RouteGuard, TunError> {
-        let mut guard = RouteGuard {
-            entries: Vec::new(),
-        };
-        for entry in entries {
-            let row = make_row(&entry);
-            let ret = unsafe { CreateIpForwardEntry(&row) };
-            if ret == 0 || ret == ERROR_OBJECT_ALREADY_EXISTS {
-                guard.entries.push(entry);
-            } else {
-                return Err(TunError::RouteAdd {
-                    prefix: entry.prefix(),
-                    code: ret,
-                });
-            }
+        if entries.is_empty() {
+            return Ok(RouteGuard { entries });
         }
-        Ok(guard)
+        if let Err(err) = run_powershell(&add_script(&entries)) {
+            let _ = run_powershell(&remove_script(&entries));
+            return Err(TunError::Routes(err));
+        }
+        Ok(RouteGuard { entries })
     }
 
     /// Best (lowest metric) IPv4 default route currently in the system table.

@@ -20,6 +20,8 @@ use tb_net::windows::{NetworkAdapter, assign_system_dns, discover_adapters, rese
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
+use crate::logging;
+
 pub const WINTUN_ADAPTER_NAME: &str = "Trackbane";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +135,9 @@ pub fn recover_stale_dns() -> Option<String> {
     let proxy_alive =
         std::net::TcpStream::connect_timeout(&loopback_dns, Duration::from_millis(150)).is_ok();
     if proxy_alive {
+        logging::info(
+            "stale DNS backup found, but 127.0.0.1:53 is in use (another instance is active): skipping recovery",
+        );
         return None;
     }
 
@@ -144,15 +149,23 @@ pub fn recover_stale_dns() -> Option<String> {
         .is_some_and(|adapter| adapter.dns_servers.iter().any(|ip| ip.is_loopback()));
     remove_backup(&path);
     if !points_to_loopback {
+        logging::info("stale DNS backup removed: adapter does not point to loopback");
         return None;
     }
     match restore_backup(&backup) {
         Ok(()) => {
+            logging::info(format!(
+                "stale DNS restored after previous crash (ifIndex {}, servers: {:?})",
+                backup.if_index, backup.servers
+            ));
             Some("DNS восстановлен после предыдущего аварийного завершения Trackbane".to_owned())
         }
-        Err(err) => Some(format!(
-            "Не удалось восстановить DNS после аварийного завершения: {err}"
-        )),
+        Err(err) => {
+            logging::error(format!("failed to restore stale DNS: {err}"));
+            Some(format!(
+                "Не удалось восстановить DNS после аварийного завершения: {err}"
+            ))
+        }
     }
 }
 
@@ -193,13 +206,24 @@ impl Protection {
             return;
         }
         self.cleaned = true;
+        logging::info(format!(
+            "stopping protection (mode: {}, tasks: {})",
+            self.mode.label(),
+            self.tasks.len()
+        ));
         for task in self.tasks.drain(..) {
             task.abort();
         }
         // Restore DNS first: the proxy is already being stopped, so leaving 127.0.0.1 in the
         // system settings for long would break name resolution.
         if let Some(backup) = self.backup.take() {
-            let _ = restore_backup(&backup);
+            match restore_backup(&backup) {
+                Ok(()) => logging::info(format!(
+                    "DNS restored (ifIndex {}, servers: {:?})",
+                    backup.if_index, backup.servers
+                )),
+                Err(err) => logging::error(format!("failed to restore DNS: {err}")),
+            }
         }
         if let Some(path) = &self.backup_path {
             remove_backup(path);
@@ -263,14 +287,20 @@ pub async fn start_protection(params: StartParams) -> Result<Protection, String>
         block_quic,
     } = params;
 
+    logging::info(format!(
+        "starting protection: upstreams={:?}, adapter={} (ifIndex {}), allow_tun={}, block_quic={}, wintun_dll={:?}",
+        upstreams, adapter.name, adapter.if_index, allow_tun, block_quic, wintun_dll
+    ));
+
     if upstreams.is_empty() {
-        return Err("Не выбрано ни одного DNS-резолвера для upstream (вкладка DNS)".to_owned());
+        let message = "Не выбрано ни одного DNS-резолвера для upstream (вкладка DNS)".to_owned();
+        logging::error(&message);
+        return Err(message);
     }
     if adapter.dns_servers.iter().any(|ip| ip.is_loopback()) {
-        return Err(
-            "DNS адаптера уже указывает на loopback (127.0.0.1). Сбросьте DNS на DHCP на вкладке DNS и повторите."
-                .to_owned(),
-        );
+        let message = "DNS адаптера уже указывает на loopback (127.0.0.1). Сбросьте DNS на DHCP на вкладке DNS и повторите.".to_owned();
+        logging::error(&message);
+        return Err(message);
     }
 
     // 1. DNS filtering proxy on 127.0.0.1:53 (UDP + TCP).
@@ -280,14 +310,23 @@ pub async fn start_protection(params: StartParams) -> Result<Protection, String>
         .with_events(dns_tx);
     let proxy = DnsProxy::new(Arc::clone(&engine), dns_config).map_err(|err| err.to_string())?;
     let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
-    let udp_socket = proxy
-        .bind_udp(listen)
-        .await
-        .map_err(|err| format!("Не удалось занять {listen} (UDP): {err}"))?;
-    let tcp_listener = proxy
-        .bind_tcp(listen)
-        .await
-        .map_err(|err| format!("Не удалось занять {listen} (TCP): {err}"))?;
+    let udp_socket = match proxy.bind_udp(listen).await {
+        Ok(socket) => socket,
+        Err(err) => {
+            let message = format!("Не удалось занять {listen} (UDP): {err}");
+            logging::error(&message);
+            return Err(message);
+        }
+    };
+    let tcp_listener = match proxy.bind_tcp(listen).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            let message = format!("Не удалось занять {listen} (TCP): {err}");
+            logging::error(&message);
+            return Err(message);
+        }
+    };
+    logging::info(format!("DNS proxy listening on {listen}"));
 
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
     let udp_proxy = proxy.clone();
@@ -325,7 +364,12 @@ pub async fn start_protection(params: StartParams) -> Result<Protection, String>
     })
     .await;
     match assign_result {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            logging::info(format!(
+                "system DNS switched to 127.0.0.1 (ifIndex {}); backup: {:?}",
+                backup.if_index, backup.servers
+            ));
+        }
         Ok(Err(err)) => {
             for task in &tasks {
                 task.abort();
@@ -333,9 +377,10 @@ pub async fn start_protection(params: StartParams) -> Result<Protection, String>
             if let Some(path) = &backup_path {
                 remove_backup(path);
             }
-            return Err(format!(
-                "Не удалось назначить DNS 127.0.0.1 (нужны права администратора): {err}"
-            ));
+            let message =
+                format!("Не удалось назначить DNS 127.0.0.1 (нужны права администратора): {err}");
+            logging::error(&message);
+            return Err(message);
         }
         Err(err) => {
             for task in &tasks {
@@ -344,7 +389,9 @@ pub async fn start_protection(params: StartParams) -> Result<Protection, String>
             if let Some(path) = &backup_path {
                 remove_backup(path);
             }
-            return Err(format!("Ошибка фоновой задачи: {err}"));
+            let message = format!("Ошибка фоновой задачи: {err}");
+            logging::error(&message);
+            return Err(message);
         }
     }
 
@@ -365,17 +412,30 @@ pub async fn start_protection(params: StartParams) -> Result<Protection, String>
         .await
         {
             Ok((tun_device, tun_routes)) => {
+                logging::info(format!(
+                    "TUN/SNI started (adapter ifIndex {})",
+                    tun_device.if_index()
+                ));
                 device = Some(tun_device);
                 routes = Some(tun_routes);
                 mode = ProtectionMode::DnsAndTun;
             }
             Err(err) => {
-                note = Some(format!("TUN/SNI недоступен: {err}"));
+                let message = format!("TUN/SNI недоступен: {err}");
+                logging::warn(&message);
+                note = Some(message);
             }
         }
     } else {
         note = Some("TUN/SNI отключён параметром --no-tun".to_owned());
+        logging::info("TUN/SNI disabled by --no-tun");
     }
+
+    logging::info(format!(
+        "protection active: {} (note: {:?})",
+        mode.label(),
+        note
+    ));
 
     Ok(Protection {
         tasks,
@@ -406,11 +466,16 @@ async fn try_start_tun(
         .map_err(|err| format!("ошибка фоновой задачи: {err}"))?
         .map_err(|err| err.to_string())?;
     let tun_if_index = device.if_index();
+    logging::info(format!("Wintun adapter ready (ifIndex {tun_if_index})"));
 
     let Some(upstream) = tun_win::discover_default_route_v4() else {
         device.shutdown();
         return Err("не найден IPv4 default route физического адаптера".to_owned());
     };
+    logging::info(format!(
+        "physical default route: ifIndex {}, gateway {}, metric {}",
+        upstream.if_index, upstream.gateway, upstream.metric
+    ));
     let planned = tun_win::plan_routes(tun_if_index, &upstream);
     let guard = match tokio::task::spawn_blocking(move || tun_win::apply_routes(planned)).await {
         Ok(Ok(guard)) => guard,
