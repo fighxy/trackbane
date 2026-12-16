@@ -495,8 +495,29 @@ async fn try_start_tun(
         ..TunProxyConfig::default()
     };
     let proxy = TunProxy::new(engine, proxy_config, Some(events));
+    let tun_stats = proxy.stats();
     tasks.push(tokio::spawn(async move {
         let _ = proxy.run(channels.packets_in, channels.packets_out).await;
+    }));
+    // Periodic diagnostics: shows event/connection rates and self-loop counter in the log.
+    tasks.push(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let stats = tun_stats.snapshot();
+            logging::info(format!(
+                "TUN stats: tcp accepted={} relayed={} blocked={} self_loops={} active={} | udp datagrams={} self_loops={} quic_dropped={}",
+                stats.tcp_accepted,
+                stats.tcp_relayed,
+                stats.tcp_blocked,
+                stats.tcp_self_loops,
+                stats.active_tcp,
+                stats.udp_datagrams,
+                stats.udp_self_loops,
+                stats.udp_quic_dropped
+            ));
+        }
     }));
 
     Ok((device, guard))

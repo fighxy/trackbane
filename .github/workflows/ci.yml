@@ -45,7 +45,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "0.2.1"
+          $version = "0.2.2"
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -104,19 +104,21 @@ jobs:
             dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
           generate_release_notes: true
           body: |
-            Trackbane ${{ github.ref_name }} — исправление TUN-маршрутов и файловые логи.
+            Trackbane ${{ github.ref_name }} — защита от петли маршрутизации TUN и диагностика нагрузки.
 
             Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64, UAC-запрос при запуске приложения).
             Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: convert/check/dns-probe/tun),
             `wintun.dll`, предсобранная база `data/trackerdb.bin`, лицензии.
 
-            Что нового в 0.2.1:
-            - исправлен запуск TUN/SNI: маршруты `/1` и LAN-bypass теперь добавляются через
-              `New-NetRoute -PolicyStore ActiveStore` (устаревший `CreateIpForwardEntry` отклонял
-              `0.0.0.0/1` с ошибкой 160 ERROR_BAD_ARGUMENTS, из-за чего защита оставалась только в DNS-режиме);
-            - файловые логи приложения: `%LOCALAPPDATA%\Trackbane\logs\trackbane.log` (ротация при 2 МБ),
-              кнопки «Открыть файл лога» / «Открыть папку логов» в «Настройках»; пишутся запуск,
-              elevate-статус, старт/стоп защиты, шаги DNS и TUN, ошибки маршрутов, паники;
-            - убрана некорректная подсказка «(run as Administrator)» у ошибок маршрутов.
+            Что нового в 0.2.2:
+            - защита от зацикливания TUN: исходящие сокеты прокси регистрируются до `connect`/`send`;
+              TCP-соединения и UDP-датаграммы, принадлежащие самому Trackbane (PID/зарегистрированный
+              локальный порт), больше не релеятся повторно — бесконечная цепочка релеев и рост памяти
+              (нагрузка 90%+ CPU) исключены;
+            - диагностика в логе каждые 5 секунд: `TUN stats: tcp accepted/relayed/blocked/self_loops/active,
+              udp datagrams/self_loops/quic_dropped`; предупреждение при высокой частоте событий;
+            - UI: в «Активности» отображаются последние 200 строк (магазин хранит 2000), размер батча
+              событий ограничен;
+            - TUN-маршруты через `New-NetRoute -PolicyStore ActiveStore` (из 0.2.1).
 
             Требования: Windows 10/11 x64. Подробности и ограничения — в README репозитория.

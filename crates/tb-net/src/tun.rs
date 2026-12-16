@@ -17,11 +17,17 @@
 //! UDP datagrams are NAT-forwarded through ephemeral host sockets (so games, calls, etc. keep
 //! working); external UDP/443 (QUIC) is dropped by default so browsers fall back to TCP/TLS
 //! where SNI is visible. ICMP echo is answered by the userspace stack.
+//!
+//! Loop protection: outbound sockets created by the proxy itself must leave through the physical
+//! adapter (`IP_UNICAST_IF` on Windows). As a safety net, connections/datagrams owned by this
+//! process (detected by PID for TCP and by the registered outbound local ports for UDP/TCP) are
+//! dropped instead of being relayed, so a misrouted outbound socket can never build an endless
+//! relay chain.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::{SinkExt, StreamExt};
@@ -79,6 +85,46 @@ pub enum TunProxyError {
     Stack(#[from] std::io::Error),
 }
 
+/// Runtime counters exposed for diagnostics/logging.
+#[derive(Debug, Default)]
+pub struct TunStats {
+    tcp_accepted: AtomicU64,
+    tcp_relayed: AtomicU64,
+    tcp_blocked: AtomicU64,
+    tcp_self_loops: AtomicU64,
+    active_tcp: AtomicU64,
+    udp_datagrams: AtomicU64,
+    udp_self_loops: AtomicU64,
+    udp_quic_dropped: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TunStatsSnapshot {
+    pub tcp_accepted: u64,
+    pub tcp_relayed: u64,
+    pub tcp_blocked: u64,
+    pub tcp_self_loops: u64,
+    pub active_tcp: u64,
+    pub udp_datagrams: u64,
+    pub udp_self_loops: u64,
+    pub udp_quic_dropped: u64,
+}
+
+impl TunStats {
+    pub fn snapshot(&self) -> TunStatsSnapshot {
+        TunStatsSnapshot {
+            tcp_accepted: self.tcp_accepted.load(Ordering::Relaxed),
+            tcp_relayed: self.tcp_relayed.load(Ordering::Relaxed),
+            tcp_blocked: self.tcp_blocked.load(Ordering::Relaxed),
+            tcp_self_loops: self.tcp_self_loops.load(Ordering::Relaxed),
+            active_tcp: self.active_tcp.load(Ordering::Relaxed),
+            udp_datagrams: self.udp_datagrams.load(Ordering::Relaxed),
+            udp_self_loops: self.udp_self_loops.load(Ordering::Relaxed),
+            udp_quic_dropped: self.udp_quic_dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TunProxy {
     inner: Arc<Inner>,
@@ -88,11 +134,56 @@ struct Inner {
     engine: Arc<Engine>,
     config: TunProxyConfig,
     events: Option<mpsc::UnboundedSender<RequestEvent>>,
+    stats: Arc<TunStats>,
+    /// Local ports of outbound sockets created by this proxy (loop detection).
+    outbound_ports: StdMutex<HashSet<u16>>,
 }
 
 struct UdpSession {
     socket: Arc<HostUdpSocket>,
     last_used_ms: Arc<AtomicU64>,
+    _lease: Option<OutboundPortLease>,
+}
+
+/// RAII registration of an outbound local port in [`Inner::outbound_ports`].
+struct OutboundPortLease {
+    inner: Arc<Inner>,
+    port: u16,
+}
+
+impl Drop for OutboundPortLease {
+    fn drop(&mut self) {
+        if let Ok(mut ports) = self.inner.outbound_ports.lock() {
+            ports.remove(&self.port);
+        }
+    }
+}
+
+struct ActiveTcpGuard<'a>(&'a AtomicU64);
+
+impl Drop for ActiveTcpGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Inner {
+    fn register_outbound_port(self: &Arc<Self>, port: u16) -> OutboundPortLease {
+        if let Ok(mut ports) = self.outbound_ports.lock() {
+            ports.insert(port);
+        }
+        OutboundPortLease {
+            inner: Arc::clone(self),
+            port,
+        }
+    }
+
+    fn is_outbound_port(&self, port: u16) -> bool {
+        self.outbound_ports
+            .lock()
+            .map(|ports| ports.contains(&port))
+            .unwrap_or(false)
+    }
 }
 
 impl TunProxy {
@@ -106,12 +197,18 @@ impl TunProxy {
                 engine,
                 config,
                 events,
+                stats: Arc::new(TunStats::default()),
+                outbound_ports: StdMutex::new(HashSet::new()),
             }),
         }
     }
 
     pub fn config(&self) -> &TunProxyConfig {
         &self.inner.config
+    }
+
+    pub fn stats(&self) -> Arc<TunStats> {
+        Arc::clone(&self.inner.stats)
     }
 
     /// Run the proxy until `packets_in` is closed or the netstack fails.
@@ -189,15 +286,32 @@ impl TunProxy {
         client_addr: SocketAddr,
         remote_addr: SocketAddr,
     ) {
+        let stats = &self.inner.stats;
+        stats.tcp_accepted.fetch_add(1, Ordering::Relaxed);
+        stats.active_tcp.fetch_add(1, Ordering::Relaxed);
+        let _active = ActiveTcpGuard(&stats.active_tcp);
+
         // Defence in depth: LAN/link-local destinations are never filtered or blocked, even if
         // a packet reaches the stack despite the bypass routes.
         if is_lan_ip(remote_addr.ip()) {
+            stats.tcp_relayed.fetch_add(1, Ordering::Relaxed);
             self.relay(&mut stream, remote_addr, &[]).await;
             return;
         }
 
+        // Loop guards: an outbound socket of this very process must never be relayed back into
+        // the TUN, otherwise every relay would spawn another relay endlessly.
+        if self.inner.is_outbound_port(client_addr.port()) {
+            stats.tcp_self_loops.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let process = connection_process(client_addr, remote_addr)
             .unwrap_or_else(|| ProcessInfo::new(0, "unknown"));
+        if process.pid != 0 && process.pid == std::process::id() {
+            stats.tcp_self_loops.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
         let (found, prefix) = sniff_stream(
             &mut stream,
             self.inner.config.sniff_limit,
@@ -220,26 +334,64 @@ impl TunProxy {
                 let _ = events.send(event);
             }
             if verdict.action == Action::Block {
+                stats.tcp_blocked.fetch_add(1, Ordering::Relaxed);
                 // Dropping the netstack stream tears the client connection down; no upstream
                 // connection is ever opened for a blocked host.
                 return;
             }
         }
 
+        stats.tcp_relayed.fetch_add(1, Ordering::Relaxed);
         self.relay(&mut stream, remote_addr, &prefix).await;
     }
 
     /// Relay the intercepted stream to the real destination, preserving the sniffed prefix.
     async fn relay(&self, stream: &mut NetTcpStream, remote_addr: SocketAddr, prefix: &[u8]) {
-        let Ok(mut upstream) =
-            connect_upstream(remote_addr, self.inner.config.bypass_if_index).await
-        else {
+        let Ok((mut upstream, _lease)) = self.open_upstream_tcp(remote_addr).await else {
             return;
         };
         if !prefix.is_empty() && upstream.write_all(prefix).await.is_err() {
             return;
         }
         let _ = tokio::io::copy_bidirectional(stream, &mut upstream).await;
+    }
+
+    /// Connect to the real destination. With `bypass_if_index` set on Windows, the socket is
+    /// bound to the physical interface (`IP_UNICAST_IF`) and registered for loop detection
+    /// before `connect`, so it does not loop back into the TUN adapter.
+    async fn open_upstream_tcp(
+        &self,
+        remote: SocketAddr,
+    ) -> std::io::Result<(HostTcpStream, Option<OutboundPortLease>)> {
+        if let Some(if_index) = self.inner.config.bypass_if_index {
+            if remote.is_ipv4() {
+                let socket = socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::STREAM,
+                    Some(socket2::Protocol::TCP),
+                )?;
+                apply_ip_unicast_if(&socket, if_index)?;
+                // Bind an ephemeral port explicitly so the local port is known before connect
+                // and can be registered for loop detection.
+                socket.bind(&socket2::SockAddr::from(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    0,
+                )))?;
+                let local_port = socket
+                    .local_addr()
+                    .ok()
+                    .and_then(|address| address.as_socket())
+                    .map(|address| address.port());
+                socket.set_nonblocking(true)?;
+                let lease = local_port.map(|port| self.inner.register_outbound_port(port));
+                let std_stream: std::net::TcpStream = socket.into();
+                let tcp_socket = TcpSocket::from_std_stream(std_stream);
+                let stream = tcp_socket.connect(remote).await?;
+                return Ok((stream, lease));
+            }
+        }
+        let stream = HostTcpStream::connect(remote).await?;
+        Ok((stream, None))
     }
 
     async fn run_udp(self, udp_socket: NetUdpSocket) {
@@ -276,11 +428,20 @@ impl TunProxy {
                     let Some((payload, client_addr, remote_addr)) = item else {
                         break;
                     };
+                    let stats = &self.inner.stats;
+                    stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
+                    // Loop guard: a datagram sent by one of our own outbound NAT sockets must
+                    // never be forwarded again (that would create an endless session chain).
+                    if self.inner.is_outbound_port(client_addr.port()) {
+                        stats.udp_self_loops.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     // Drop QUIC to external hosts: HTTPS then falls back to TCP/TLS with visible SNI.
                     if self.inner.config.block_quic
                         && remote_addr.port() == 443
                         && !is_lan_ip(remote_addr.ip())
                     {
+                        stats.udp_quic_dropped.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let key = (client_addr, remote_addr);
@@ -294,8 +455,8 @@ impl TunProxy {
                     let socket_opt = if let Some(socket) = existing {
                         Some(socket)
                     } else {
-                        match bind_outbound_udp(remote_addr, self.inner.config.bypass_if_index).await {
-                            Ok(socket) => {
+                        match self.open_udp_session_socket(remote_addr).await {
+                            Ok((socket, lease)) => {
                                 // Connected socket: only datagrams from `remote_addr` are received.
                                 if socket.connect(remote_addr).await.is_err() {
                                     None
@@ -329,6 +490,7 @@ impl TunProxy {
                                         UdpSession {
                                             socket: Arc::clone(&socket),
                                             last_used_ms,
+                                            _lease: lease,
                                         },
                                     );
                                     Some(socket)
@@ -348,54 +510,44 @@ impl TunProxy {
         }
         writer_task.abort();
     }
-}
 
-/// Connect to the real destination. With `bypass_if_index` set on Windows, the socket is bound
-/// to the physical interface (`IP_UNICAST_IF`) so it does not loop back into the TUN adapter.
-async fn connect_upstream(
-    remote: SocketAddr,
-    bypass_if_index: Option<u32>,
-) -> std::io::Result<HostTcpStream> {
-    if let Some(if_index) = bypass_if_index {
-        if remote.is_ipv4() {
-            let socket = socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::STREAM,
-                Some(socket2::Protocol::TCP),
-            )?;
-            apply_ip_unicast_if(&socket, if_index)?;
-            socket.set_nonblocking(true)?;
-            let std_stream: std::net::TcpStream = socket.into();
-            let tcp_socket = TcpSocket::from_std_stream(std_stream);
-            return tcp_socket.connect(remote).await;
+    /// Create an outbound UDP socket bound to the physical interface (when configured) and
+    /// registered for loop detection.
+    async fn open_udp_session_socket(
+        &self,
+        remote: SocketAddr,
+    ) -> std::io::Result<(HostUdpSocket, Option<OutboundPortLease>)> {
+        if let Some(if_index) = self.inner.config.bypass_if_index {
+            if remote.is_ipv4() {
+                let socket = socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )?;
+                apply_ip_unicast_if(&socket, if_index)?;
+                socket.bind(&socket2::SockAddr::from(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    0,
+                )))?;
+                let local_port = socket
+                    .local_addr()
+                    .ok()
+                    .and_then(|address| address.as_socket())
+                    .map(|address| address.port());
+                socket.set_nonblocking(true)?;
+                let lease = local_port.map(|port| self.inner.register_outbound_port(port));
+                let std_socket: std::net::UdpSocket = socket.into();
+                let udp = HostUdpSocket::from_std(std_socket)?;
+                return Ok((udp, lease));
+            }
         }
+        let bind_addr = if remote.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+        Ok((HostUdpSocket::bind(bind_addr).await?, None))
     }
-    HostTcpStream::connect(remote).await
-}
-
-async fn bind_outbound_udp(
-    remote: SocketAddr,
-    bypass_if_index: Option<u32>,
-) -> std::io::Result<HostUdpSocket> {
-    if let Some(if_index) = bypass_if_index {
-        if remote.is_ipv4() {
-            let socket = socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )?;
-            apply_ip_unicast_if(&socket, if_index)?;
-            socket.set_nonblocking(true)?;
-            let std_socket: std::net::UdpSocket = socket.into();
-            return HostUdpSocket::from_std(std_socket);
-        }
-    }
-    let bind_addr = if remote.is_ipv4() {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    };
-    HostUdpSocket::bind(bind_addr).await
 }
 
 /// `IP_UNICAST_IF`: MSDN requires the interface index in network byte order.

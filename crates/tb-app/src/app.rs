@@ -46,6 +46,8 @@ const BLOCK: u32 = 0xff6b7a;
 const ALLOW: u32 = 0x3ecf8e;
 const WARN: u32 = 0xf5b942;
 const HISTORY_CAPACITY: usize = 2000;
+/// Maximum number of activity rows rendered per frame (the store keeps more).
+const ACTIVITY_ROWS_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -219,6 +221,7 @@ impl AppView {
 
         // Live events listener: batches events and stores them into the activity store.
         cx.spawn(async move |this, cx| {
+            let mut last_rate_warning: Option<std::time::Instant> = None;
             loop {
                 let Some(first) = events_rx.recv().await else {
                     break;
@@ -227,8 +230,28 @@ impl AppView {
                 cx.background_executor()
                     .timer(Duration::from_millis(80))
                     .await;
-                while let Ok(event) = events_rx.try_recv() {
-                    batch.push(event);
+                while batch.len() < 1000 {
+                    match events_rx.try_recv() {
+                        Ok(event) => batch.push(event),
+                        Err(_) => break,
+                    }
+                }
+                if batch.len() >= 100 {
+                    let now = std::time::Instant::now();
+                    let should_warn = last_rate_warning
+                        .map(|last| now.duration_since(last) >= Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if should_warn {
+                        last_rate_warning = Some(now);
+                        logging::warn(format!(
+                            "high event rate: {} events in one UI batch (sample host: {})",
+                            batch.len(),
+                            batch
+                                .last()
+                                .map(|event| event.host.clone())
+                                .unwrap_or_default()
+                        ));
+                    }
                 }
                 if this
                     .update(cx, |view, cx| {
@@ -1035,7 +1058,7 @@ impl AppView {
     // ------------------------------------------------------------------ Activity
 
     fn view_activity(&self, cx: &mut Context<Self>) -> AnyElement {
-        let records = self.store.recent(1000);
+        let records = self.store.recent(ACTIVITY_ROWS_LIMIT);
         let filter_label = if self.activity_only_blocked {
             "Фильтр: только заблокированные"
         } else {
