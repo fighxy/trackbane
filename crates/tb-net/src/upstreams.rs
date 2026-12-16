@@ -367,7 +367,12 @@ fn build_probe_query(domain: &str) -> Option<Vec<u8>> {
     packet.extend_from_slice(&[0x01, 0x00]); // RD
     packet.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
     for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
             return None;
         }
         packet.push(label.len() as u8);
