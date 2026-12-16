@@ -17,6 +17,7 @@ fn main() {
     let mut db_path: Option<PathBuf> = None;
     let mut wintun_dll: Option<PathBuf> = None;
     let mut allow_tun = true;
+    let mut elevated_flag = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -29,6 +30,9 @@ fn main() {
             "--no-tun" => {
                 allow_tun = false;
             }
+            "--elevated" => {
+                elevated_flag = true;
+            }
             "--help" | "-h" => {
                 println!(
                     "trackbane-ui [--db <trackerdb.bin|trackerdb.json>] [--wintun-dll <path>] [--no-tun]"
@@ -37,6 +41,13 @@ fn main() {
             }
             _ => {}
         }
+    }
+
+    // Administrator rights are required for switching system DNS and creating the TUN adapter.
+    // The app runs without a requireAdministrator manifest (to keep the default Windows manifest);
+    // instead it re-launches itself elevated via UAC when started without elevation.
+    if !elevated_flag && !is_elevated() && relaunch_elevated() {
+        return;
     }
 
     let (db, db_status) = db::load_database(db_path.as_deref());
@@ -91,4 +102,89 @@ fn main() {
         });
 
     drop(runtime);
+}
+
+/// True when the current process already runs with an elevated token.
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    true
+}
+
+/// Re-launch the current executable elevated (UAC prompt). Returns true when the elevated
+/// instance was started and this process should exit.
+#[cfg(windows)]
+fn relaunch_elevated() -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut params: Vec<String> = std::env::args().skip(1).collect();
+    params.push("--elevated".to_owned());
+    let params_line = params
+        .iter()
+        .map(|arg| {
+            if arg.contains(' ') {
+                format!("\"{arg}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let parameters = wide(&params_line);
+    let exe_wide: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let _ = exe_wide;
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            parameters.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (result as isize) > 32
+}
+
+#[cfg(not(windows))]
+fn relaunch_elevated() -> bool {
+    false
 }
