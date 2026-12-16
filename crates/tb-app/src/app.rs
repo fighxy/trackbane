@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -779,7 +780,8 @@ impl AppView {
         custom_input_line.push(
             div()
                 .w(px(280.))
-                .child(Input::new(&self.custom_dns_input).cleanable(false)),
+                .child(Input::new(&self.custom_dns_input).cleanable(false))
+                .into_any_element(),
         );
 
         div()
@@ -921,11 +923,7 @@ impl AppView {
                                 !self.dns_busy,
                                 cx,
                                 |this, cx| {
-                                    let value = this
-                                        .custom_dns_input
-                                        .read(cx)
-                                        .value(cx)
-                                        .to_string();
+                                    let value = this.custom_dns_input.read(cx).value().to_string();
                                     match this.add_custom(&value) {
                                         Ok(message) => this.dns_message = Some(message),
                                         Err(message) => this.dns_message = Some(message),
