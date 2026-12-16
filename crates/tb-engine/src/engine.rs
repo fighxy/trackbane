@@ -218,8 +218,9 @@ impl Engine {
 
     /// Returns `(most_specific_blocked_match, allowed_matches)`.
     ///
-    /// Precedence: user rules (most specific suffix wins) → built-in Windows/Office telemetry
-    /// list (when enabled) → Ghostery trackerdb entries.
+    /// Precedence: user rules (most specific suffix wins) → Ghostery trackerdb (when it blocks,
+    /// keeping its detailed attribution) → built-in Windows/Office telemetry and Russian tracker
+    /// lists as a fallback for hosts the trackerdb does not block under the active policy.
     fn domain_matches(&self, host: &str) -> (Option<MatchDetails>, Vec<MatchDetails>) {
         // 1. User-defined rules override all automatic blocking.
         if let Some(decision) = self.rules.decision(host) {
@@ -253,47 +254,9 @@ impl Engine {
         }
 
         let mut blocked: Option<MatchDetails> = None;
-
-        // 2. Built-in Windows/Office telemetry list.
-        if self.policy.blocks_windows_telemetry() {
-            if let Some(matched) = windows_telemetry_match(host) {
-                blocked = Some(MatchDetails {
-                    reason: MatchReason::Domain,
-                    matched: matched.to_owned(),
-                    tracker: Some(TrackerInfo {
-                        pattern_key: "windows_telemetry".to_owned(),
-                        pattern_name: "Телеметрия Windows / Office".to_owned(),
-                        category_key: "windows_telemetry".to_owned(),
-                        category_name: "Телеметрия Windows".to_owned(),
-                        organization: Some("Microsoft".to_owned()),
-                    }),
-                    blocked: true,
-                    skip_reason: None,
-                });
-            }
-        }
-
-        // 3. Built-in Russian tracker/counter/adtech list.
-        if blocked.is_none() && self.policy.blocks_russian_trackers() {
-            if let Some(matched) = ru_tracker_match(host) {
-                blocked = Some(MatchDetails {
-                    reason: MatchReason::Domain,
-                    matched: matched.to_owned(),
-                    tracker: Some(TrackerInfo {
-                        pattern_key: "ru_trackers".to_owned(),
-                        pattern_name: "Российские трекеры и счётчики".to_owned(),
-                        category_key: "ru_trackers".to_owned(),
-                        category_name: "Российские трекеры".to_owned(),
-                        organization: None,
-                    }),
-                    blocked: true,
-                    skip_reason: None,
-                });
-            }
-        }
-
-        // 4. Ghostery trackerdb entries.
         let mut allowed = Vec::new();
+
+        // 2. Ghostery trackerdb entries.
         for found in self.db.lookup_host(host) {
             let Some(tracker) = self.tracker_info(found.pattern_idx) else {
                 continue;
@@ -318,6 +281,45 @@ impl Engine {
                 }
             } else {
                 allowed.push(details);
+            }
+        }
+
+        // 3. Built-in Windows/Office telemetry list (fallback when the trackerdb does not block).
+        if blocked.is_none() && self.policy.blocks_windows_telemetry() {
+            if let Some(matched) = windows_telemetry_match(host) {
+                blocked = Some(MatchDetails {
+                    reason: MatchReason::Domain,
+                    matched: matched.to_owned(),
+                    tracker: Some(TrackerInfo {
+                        pattern_key: "windows_telemetry".to_owned(),
+                        pattern_name: "Телеметрия Windows / Office".to_owned(),
+                        category_key: "windows_telemetry".to_owned(),
+                        category_name: "Телеметрия Windows".to_owned(),
+                        organization: Some("Microsoft".to_owned()),
+                    }),
+                    blocked: true,
+                    skip_reason: None,
+                });
+            }
+        }
+
+        // 4. Built-in Russian tracker/counter/adtech list (fallback when the trackerdb does not
+        //    block; hosts already blocked by Ghostery keep their detailed attribution).
+        if blocked.is_none() && self.policy.blocks_russian_trackers() {
+            if let Some(matched) = ru_tracker_match(host) {
+                blocked = Some(MatchDetails {
+                    reason: MatchReason::Domain,
+                    matched: matched.to_owned(),
+                    tracker: Some(TrackerInfo {
+                        pattern_key: "ru_trackers".to_owned(),
+                        pattern_name: "Российские трекеры и счётчики".to_owned(),
+                        category_key: "ru_trackers".to_owned(),
+                        category_name: "Российские трекеры".to_owned(),
+                        organization: None,
+                    }),
+                    blocked: true,
+                    skip_reason: None,
+                });
             }
         }
         (blocked, allowed)
@@ -626,8 +628,14 @@ mod tests {
     #[test]
     fn russian_trackers_are_blocked_and_configurable() {
         let engine = Engine::new(sample_db(), Policy::balanced());
+        // Already covered by the trackerdb: still blocked, with the trackerdb attribution.
+        let metrika = engine.check_host("mc.yandex.ru");
+        assert_eq!(metrika.action, Action::Block);
+        assert_eq!(
+            pattern_key(&metrika.primary.expect("blocked match")),
+            Some("yandex_metrika")
+        );
         for host in [
-            "mc.yandex.ru",
             "appmetrica.yandex.ru",
             "yandexmetrica.com",
             "top.mail.ru",
