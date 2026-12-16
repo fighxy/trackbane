@@ -45,7 +45,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "0.3.1"
+          $version = "0.3.2"
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -104,11 +104,16 @@ jobs:
             dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
           generate_release_notes: true
           body: |
-            Trackbane ${{ github.ref_name }} — блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил (исправление 0.3.1: `yastatic.net` исключён в профиле balanced, чтобы не ломать сайты с Yandex CDN).
+            Trackbane ${{ github.ref_name }} — блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил (0.3.2: явная запись штатного завершения в лог; 0.3.1: `yastatic.net` исключён в профиле balanced, чтобы не ломать сайты с Yandex CDN).
 
             Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64, UAC-запрос при запуске приложения).
             Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: convert/check/dns-probe/tun),
             `wintun.dll`, предсобранная база `data/trackerdb.bin`, лицензии.
+
+            Что нового в 0.3.2:
+            - в лог добавлена строка `application shutting down (window closed, installer Restart Manager, or OS session end)` перед штатной остановкой защиты — теперь видно, что приложение закрыто установщиком обновления / окном / завершением сеанса, а не упало;
+            - установка обновления поверх запущенного Trackbane: установщик через Windows Restart Manager закрывает приложение (это штатное поведение Inno Setup, DNS и маршруты восстанавливаются); после установки запустите Trackbane заново;
+            - исправление 0.3.1: `yastatic.net` (Yandex CDN) исключён в профиле balanced.
 
             Что нового в 0.3.0:
             - встроенный список телеметрии Windows и Office (44 правила, включён по умолчанию): `events.data.microsoft.com`

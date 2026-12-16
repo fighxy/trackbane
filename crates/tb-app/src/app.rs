@@ -2286,6 +2286,11 @@ impl AppView {
 
 impl Drop for AppView {
     fn drop(&mut self) {
+        // Explicit line so the log distinguishes a normal shutdown (window closed, installer
+        // Restart Manager, OS session end) from a crash: a hard crash or panic never reaches it.
+        logging::info(
+            "application shutting down (window closed, installer Restart Manager, or OS session end)",
+        );
         // Protection's Drop restores DNS, removes TUN routes and stops the Wintun session.
         self.protection.take();
     }

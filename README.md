@@ -9,7 +9,7 @@
 > сборки — в [Releases](https://github.com/fighxy/trackbane/releases). Сетевые проверки
 > DNS-резолверов на машине разработки выполнялись (см. раздел «DNS»).
 
-## Статус (v0.3.1)
+## Статус (v0.3.2)
 
 | Crate | Назначение |
 |---|---|
@@ -297,6 +297,14 @@ GitHub Actions (`.github/workflows/ci.yml`) на каждый push/PR собир
 (подписанный с wintun.net), `data/trackerdb.bin` (собирается в CI командой `trackbane convert`),
 лицензии и README; создаёт ярлыки в меню «Пуск» и (опционально) на рабочем столе. Иконка
 приложения и установщика генерируется скриптом `scripts/make_icon.py` (исходник — `assets/logo.svg`).
+
+**Установка обновления поверх запущенного Trackbane.** Установщик Inno Setup через Windows
+Restart Manager штатно закрывает `trackbane-ui.exe` перед заменой файлов. В логе это выглядит как
+`application shutting down (window closed, installer Restart Manager, or OS session end)` →
+`stopping protection` → `DNS restored` (без строки `protection disabled from UI`); DNS и маршруты
+TUN при этом восстанавливаются, а после установки приложение нужно запустить заново. Это не
+падение: при реальном крахе или панике строка `application shutting down` в логе отсутствует
+(паника пишется как `panic: ...`, а аварийное завершение — как отсутствие штатной остановки).
 
 ## Сборка и запуск (на машине разработчика)
 
