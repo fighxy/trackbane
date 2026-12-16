@@ -8,6 +8,7 @@
 //! Administrator rights allow it. Live events from both proxies are recorded into the
 //! in-memory activity store and shown on the Dashboard / Processes / Activity screens.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,7 +21,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tb_activity::{ActivityStore, AddressSummary, ProcessSummary, RequestEvent, RequestRecord};
 use tb_data::Database;
-use tb_engine::{Action, Engine, MatchReason, Policy, SkipReason, TrackerInfo};
+use tb_engine::{
+    Action, CustomRules, Engine, MatchReason, Policy, RU_TRACKER_RULES, SkipReason, TrackerInfo,
+    WINDOWS_TELEMETRY_RULES, assess_request, rule_matches_host,
+};
 use tb_net::upstreams::{
     DnsSelection, ResolverCatalog, ResolverEntry, ResolverKind, ResolverProbe,
     make_custom_resolver, probe_catalog,
@@ -33,6 +37,7 @@ use tokio::sync::mpsc;
 
 use crate::logging;
 use crate::protection::{Protection, StartParams, recover_stale_dns, start_protection};
+use crate::rules::{load_rules, rules_file_path, save_rules};
 
 const BG: u32 = 0x0f1522;
 const BG_SIDEBAR: u32 = 0x0b101b;
@@ -48,12 +53,17 @@ const WARN: u32 = 0xf5b942;
 const HISTORY_CAPACITY: usize = 2000;
 /// Maximum number of activity rows rendered per frame (the store keeps more).
 const ACTIVITY_ROWS_LIMIT: usize = 200;
+/// Maximum number of suspicious host candidates kept in memory.
+const SUSPICIOUS_CAPACITY: usize = 300;
+/// Maximum number of suspicious host rows rendered per frame.
+const ANALYTICS_ROWS_LIMIT: usize = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     Dashboard,
     Processes,
     Activity,
+    Analytics,
     Dns,
     Settings,
 }
@@ -61,6 +71,18 @@ enum Section {
 struct ProbeSummary {
     ok: bool,
     details: String,
+}
+
+/// An unknown, allowed host that matched the analytics heuristics and is awaiting a user
+/// decision (block → persistent user rule, or allow → persistent allow rule).
+#[derive(Debug, Clone)]
+struct SuspiciousHost {
+    host: String,
+    score: u8,
+    signals: Vec<String>,
+    count: u64,
+    last_seen_ms: u64,
+    processes: BTreeSet<String>,
 }
 
 pub struct AppView {
@@ -72,6 +94,12 @@ pub struct AppView {
     section: Section,
     selected_process: Option<(String, u32)>,
     activity_only_blocked: bool,
+
+    // Real-time analytics candidates and user rules ("user database")
+    suspicious: BTreeMap<String, SuspiciousHost>,
+    custom_rules: CustomRules,
+    rules_message: Option<String>,
+    rule_input: Entity<InputState>,
 
     // Protection
     protection: Option<Protection>,
@@ -104,7 +132,12 @@ impl AppView {
         allow_tun: bool,
     ) -> Self {
         let policy = Policy::balanced();
-        let engine = Arc::new(Engine::new(Arc::clone(&db), policy.clone()));
+        let (custom_rules, rules_message) = load_rules();
+        let engine = Arc::new(Engine::with_rules(
+            Arc::clone(&db),
+            policy.clone(),
+            custom_rules.clone(),
+        ));
 
         // If a previous run crashed while DNS pointed to 127.0.0.1, restore it first.
         let status_message = recover_stale_dns();
@@ -116,6 +149,8 @@ impl AppView {
         let catalog = selection.catalog(&system_dns);
         let custom_dns_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Свой DNS, например 94.140.14.140"));
+        let rule_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Домен: analytics.example.com"));
 
         Self {
             db,
@@ -126,6 +161,10 @@ impl AppView {
             section: Section::Dashboard,
             selected_process: None,
             activity_only_blocked: false,
+            suspicious: BTreeMap::new(),
+            custom_rules,
+            rules_message,
+            rule_input,
             protection: None,
             protection_busy: false,
             status_message,
@@ -156,14 +195,158 @@ impl AppView {
 
     fn rebuild_after_policy(&mut self, cx: &mut Context<Self>) {
         logging::info(format!(
-            "policy changed: blocked categories = {:?}",
-            self.policy.blocked_categories().collect::<Vec<_>>()
+            "policy changed: blocked categories = {:?}, windows_telemetry = {}, ru_trackers = {}",
+            self.policy.blocked_categories().collect::<Vec<_>>(),
+            self.policy.blocks_windows_telemetry(),
+            self.policy.blocks_russian_trackers()
         ));
-        self.engine = Arc::new(Engine::new(Arc::clone(&self.db), self.policy.clone()));
+        self.rebuild_engine(cx);
+    }
+
+    /// Rebuild the decision engine from the current policy and user rules. If protection is
+    /// active it is restarted so both proxies pick up the new engine.
+    fn rebuild_engine(&mut self, cx: &mut Context<Self>) {
+        self.engine = Arc::new(Engine::with_rules(
+            Arc::clone(&self.db),
+            self.policy.clone(),
+            self.custom_rules.clone(),
+        ));
         if self.protection.is_some() {
-            // Restart protection so the running proxies use the updated engine.
             self.stop_protection(cx, true);
         }
+    }
+
+    /// Feed a live event into the analytics review queue: unknown, allowed hosts matching the
+    /// heuristics are collected; hosts that become known/blocked/user-allowed are removed.
+    fn observe_event(&mut self, event: &RequestEvent) {
+        if event.action == Action::Block || event.tracker.is_some() {
+            self.suspicious.remove(&event.host);
+            return;
+        }
+        if event.skip_reason.is_some() {
+            return;
+        }
+        let Some(assessment) = assess_request(&event.host, event.url.as_deref()) else {
+            return;
+        };
+        let process_label = if event.process.pid == 0 {
+            event.process.name.clone()
+        } else {
+            format!("{} ({})", event.process.name, event.process.pid)
+        };
+        if let Some(entry) = self.suspicious.get_mut(&event.host) {
+            entry.count += 1;
+            entry.last_seen_ms = entry.last_seen_ms.max(event.timestamp_ms);
+            entry.score = entry.score.max(assessment.score);
+            for signal in assessment.signals {
+                if !entry.signals.contains(&signal) {
+                    entry.signals.push(signal);
+                }
+            }
+            entry.processes.insert(process_label);
+        } else if self.suspicious.len() < SUSPICIOUS_CAPACITY {
+            let mut processes = BTreeSet::new();
+            processes.insert(process_label);
+            self.suspicious.insert(
+                event.host.clone(),
+                SuspiciousHost {
+                    host: event.host.clone(),
+                    score: assessment.score,
+                    signals: assessment.signals,
+                    count: 1,
+                    last_seen_ms: event.timestamp_ms,
+                    processes,
+                },
+            );
+        }
+    }
+
+    fn prune_suspicious_matching(&mut self, rule: &str) {
+        self.suspicious
+            .retain(|host, _| !rule_matches_host(host, rule));
+    }
+
+    fn rules_changed(&mut self, cx: &mut Context<Self>, message: String) {
+        match save_rules(&self.custom_rules) {
+            Ok(()) => {
+                self.rules_message = Some(message.clone());
+                logging::info(format!(
+                    "user rules changed: blocked={} allowed={} ({message})",
+                    self.custom_rules.blocked.len(),
+                    self.custom_rules.allowed.len()
+                ));
+            }
+            Err(err) => {
+                logging::error(format!("rules save failed: {err}"));
+                self.rules_message =
+                    Some(format!("{message}, но сохранить правила не удалось: {err}"));
+            }
+        }
+        self.rebuild_engine(cx);
+        cx.notify();
+    }
+
+    fn block_host(&mut self, host: &str, cx: &mut Context<Self>) {
+        match self.custom_rules.add_blocked(host) {
+            Ok(normalized) => {
+                self.prune_suspicious_matching(&normalized);
+                self.rules_changed(
+                    cx,
+                    format!("Домен {normalized} добавлен в пользовательскую базу блокировки"),
+                );
+            }
+            Err(err) => {
+                self.rules_message = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn allow_host(&mut self, host: &str, cx: &mut Context<Self>) {
+        match self.custom_rules.add_allowed(host) {
+            Ok(normalized) => {
+                self.prune_suspicious_matching(&normalized);
+                self.rules_changed(
+                    cx,
+                    format!("Домен {normalized} добавлен в разрешённые (исключён из блокировки)"),
+                );
+            }
+            Err(err) => {
+                self.rules_message = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn remove_rule(&mut self, host: &str, blocked: bool, cx: &mut Context<Self>) {
+        let removed = if blocked {
+            self.custom_rules.remove_blocked(host)
+        } else {
+            self.custom_rules.remove_allowed(host)
+        };
+        if removed {
+            let message = if blocked {
+                format!("Правило блокировки {host} удалено")
+            } else {
+                format!("Правило разрешения {host} удалено")
+            };
+            self.rules_changed(cx, message);
+        }
+    }
+
+    fn add_rule_from_input(&mut self, block: bool, cx: &mut Context<Self>) {
+        let value = self.rule_input.read(cx).value().to_string();
+        if block {
+            self.block_host(&value, cx);
+        } else {
+            self.allow_host(&value, cx);
+        }
+    }
+
+    fn clear_suspicious(&mut self, cx: &mut Context<Self>) {
+        self.suspicious.clear();
+        self.rules_message = Some("Список подозрительных запросов очищен".to_owned());
+        cx.notify();
     }
 
     fn clear_history(&mut self, cx: &mut Context<Self>) {
@@ -256,6 +439,7 @@ impl AppView {
                 if this
                     .update(cx, |view, cx| {
                         for event in batch {
+                            view.observe_event(&event);
                             view.store.record(event);
                         }
                         cx.notify();
@@ -748,6 +932,7 @@ impl AppView {
             .child(self.nav_item(Section::Dashboard, "Обзор", cx))
             .child(self.nav_item(Section::Processes, "Процессы", cx))
             .child(self.nav_item(Section::Activity, "Активность", cx))
+            .child(self.nav_item(Section::Analytics, "Аналитика", cx))
             .child(self.nav_item(Section::Dns, "DNS", cx))
             .child(self.nav_item(Section::Settings, "Настройки", cx))
             .child(div().flex_1())
@@ -760,6 +945,7 @@ impl AppView {
             Section::Dashboard => self.view_dashboard(cx),
             Section::Processes => self.view_processes(cx),
             Section::Activity => self.view_activity(cx),
+            Section::Analytics => self.view_analytics(cx),
             Section::Dns => self.view_dns(cx),
             Section::Settings => self.view_settings(cx),
         };
@@ -1120,6 +1306,404 @@ impl AppView {
                     ),
             )
             .child(div().flex().flex_col().gap_2().w_full().children(rows))
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Analytics
+
+    fn builtin_lists_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let windows_on = self.policy.blocks_windows_telemetry();
+        let ru_on = self.policy.blocks_russian_trackers();
+        card()
+            .w_full()
+            .gap_2()
+            .child(div().text_sm().font_semibold().child("Встроенные списки блокировки"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Дополняют базу Ghostery и работают в DNS- и TUN/SNI-режимах. Не затрагивают Центр обновления Windows, активацию, вход в учётную запись, порталы yandex.ru / vk.com / mail.ru и их CDN."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(action_button(
+                        "toggle-windows-telemetry",
+                        if windows_on {
+                            "Телеметрия Windows и Office: блокируется"
+                        } else {
+                            "Телеметрия Windows и Office: разрешена"
+                        },
+                        windows_on,
+                        true,
+                        cx,
+                        |this, cx| {
+                            let next = !this.policy.blocks_windows_telemetry();
+                            this.policy.set_windows_telemetry_blocking(next);
+                            this.rebuild_after_policy(cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Правил: {}", WINDOWS_TELEMETRY_RULES.len())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(action_button(
+                        "toggle-ru-trackers",
+                        if ru_on {
+                            "Российские трекеры и счётчики: блокируются"
+                        } else {
+                            "Российские трекеры и счётчики: разрешены"
+                        },
+                        ru_on,
+                        true,
+                        cx,
+                        |this, cx| {
+                            let next = !this.policy.blocks_russian_trackers();
+                            this.policy.set_russian_trackers_blocking(next);
+                            this.rebuild_after_policy(cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Правил: {}", RU_TRACKER_RULES.len())),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Пути на общих порталах (vk.com/rtrg, yandex.ru/clck/..., mail.ru/pixel/...) на уровне DNS/SNI не блокируются без поломки самих сайтов — для них нужен MITM-режим или пользовательские правила."),
+            )
+            .into_any_element()
+    }
+
+    fn rule_row(&self, host: &str, blocked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let host_owned = host.to_owned();
+        let id = SharedString::from(format!(
+            "rule-{}-{}",
+            if blocked { "block" } else { "allow" },
+            host
+        ));
+        let button_id = SharedString::from(format!(
+            "rule-remove-{}-{}",
+            if blocked { "block" } else { "allow" },
+            host
+        ));
+        div()
+            .id(id)
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(8.))
+            .bg(rgb(PANEL_2))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(badge(
+                if blocked {
+                    "блокируется"
+                } else {
+                    "разрешается"
+                },
+                if blocked { BLOCK } else { ALLOW },
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(host.to_owned()),
+            )
+            .child(action_button(
+                button_id,
+                "Удалить",
+                false,
+                true,
+                cx,
+                move |this, cx| {
+                    this.remove_rule(&host_owned, blocked, cx);
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn view_analytics(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut suspicious: Vec<&SuspiciousHost> = self.suspicious.values().collect();
+        suspicious.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+                .then_with(|| a.host.cmp(&b.host))
+        });
+
+        let mut suspicious_rows: Vec<AnyElement> = Vec::new();
+        if suspicious.is_empty() {
+            suspicious_rows.push(muted(
+                "Подозрительных неизвестных запросов пока нет. Включите защиту и пользуйтесь обычными приложениями — кандидаты появятся здесь в реальном времени.",
+            ));
+        }
+        for item in suspicious.iter().take(ANALYTICS_ROWS_LIMIT) {
+            let block_host = item.host.clone();
+            let allow_host = item.host.clone();
+            let score_color = if item.score >= 70 { BLOCK } else { WARN };
+            let processes = if item.processes.is_empty() {
+                "—".to_owned()
+            } else {
+                item.processes
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            suspicious_rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgb(PANEL_2))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(badge(format!("риск {}", item.score), score_color))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(item.host.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("{} запр.", item.count)),
+                            )
+                            .child(action_button(
+                                SharedString::from(format!("insight-block-{}", item.host)),
+                                "Блокировать",
+                                true,
+                                true,
+                                cx,
+                                move |this, cx| this.block_host(&block_host, cx),
+                            ))
+                            .child(action_button(
+                                SharedString::from(format!("insight-allow-{}", item.host)),
+                                "Разрешить",
+                                false,
+                                true,
+                                cx,
+                                move |this, cx| this.allow_host(&allow_host, cx),
+                            )),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "Признаки: {} · процессы: {} · последний раз: {}",
+                        item.signals.join(", "),
+                        processes,
+                        format_time_ms(item.last_seen_ms)
+                    ))),
+            );
+        }
+
+        let total_rules = self.custom_rules.blocked.len() + self.custom_rules.allowed.len();
+        let stats = div()
+            .flex()
+            .flex_row()
+            .gap_4()
+            .w_full()
+            .child(stat_card(
+                "Кандидатов на проверке",
+                suspicious.len().to_string(),
+                WARN,
+            ))
+            .child(stat_card(
+                "Пользовательских правил",
+                total_rules.to_string(),
+                ACCENT,
+            ))
+            .child(stat_card(
+                "Заблокировано запросов",
+                self.store.total_blocked().to_string(),
+                BLOCK,
+            ));
+
+        let rule_input_line: AnyElement = div()
+            .w(px(320.))
+            .child(Input::new(&self.rule_input).cleanable(false))
+            .into_any_element();
+
+        let rules_path_text = rules_file_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "недоступен".to_owned());
+
+        let mut rule_rows: Vec<AnyElement> = Vec::new();
+        for host in &self.custom_rules.blocked {
+            rule_rows.push(self.rule_row(host, true, cx));
+        }
+        for host in &self.custom_rules.allowed {
+            rule_rows.push(self.rule_row(host, false, cx));
+        }
+        if rule_rows.is_empty() {
+            rule_rows.push(muted(
+                "Пользовательских правил пока нет. Заблокируйте подозрительный домен выше или добавьте правило вручную.",
+            ));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(section_header(
+                "Аналитика",
+                "Подозрительные запросы в реальном времени и пополнение пользовательской базы",
+            ))
+            .child(self.builtin_lists_card(cx))
+            .child(stats)
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .w_full()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("Подозрительные неизвестные запросы"),
+                            )
+                            .child(action_button(
+                                "suspicious-clear",
+                                "Очистить список",
+                                false,
+                                true,
+                                cx,
+                                |this, cx| this.clear_suspicious(cx),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Сюда попадают разрешённые запросы к неизвестным базе доменам с признаками аналитики и слежения в имени или URL (analytics, telemetry, track, metrics, collect, pixel, metrika, счётчики, рекламные сети и т.п.). «Блокировать» добавляет домен в пользовательскую базу и применяет правило (защита перезапускается), «Разрешить» больше не показывает домен."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .w_full()
+                            .children(suspicious_rows),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("Пополнить базу вручную"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Домен или URL: правило блокировки действует на домен и все поддомены, разрешение исключает домен из всех автоматических блокировок. Правила сохраняются в rules.json и применяются сразу."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(rule_input_line)
+                            .child(action_button(
+                                "rule-add-block",
+                                "Заблокировать",
+                                true,
+                                true,
+                                cx,
+                                |this, cx| this.add_rule_from_input(true, cx),
+                            ))
+                            .child(action_button(
+                                "rule-add-allow",
+                                "Разрешить",
+                                false,
+                                true,
+                                cx,
+                                |this, cx| this.add_rule_from_input(false, cx),
+                            )),
+                    )
+                    .when(self.rules_message.is_some(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(WARN))
+                                .child(self.rules_message.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Файл правил: {rules_path_text}")),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("Пользовательская база правил"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Пользовательские правила имеют приоритет над встроенными списками и базой Ghostery; при совпадении побеждает более специфичный суффикс."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .w_full()
+                            .children(rule_rows),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1609,11 +2193,12 @@ impl AppView {
                             )),
                     ),
             )
+            .child(self.builtin_lists_card(cx))
             .child(
                 card()
                     .w_full()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().child("Категории трекеров"))
+                    .child(div().text_sm().font_semibold().child("Категории трекеров Ghostery"))
                     .child(
                         div()
                             .text_xs()
@@ -1772,6 +2357,9 @@ fn category_title_ru(key: &str, fallback: &str) -> String {
         "site_analytics" => "Аналитика сайтов".to_owned(),
         "social_media" => "Соцсети".to_owned(),
         "utilities" => "Утилиты".to_owned(),
+        "windows_telemetry" => "Телеметрия Windows".to_owned(),
+        "ru_trackers" => "Российские трекеры".to_owned(),
+        "user_rules" => "Пользовательские правила".to_owned(),
         _ => fallback.to_owned(),
     }
 }
@@ -2125,6 +2713,7 @@ fn describe_skip(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::CategoryNotBlocked => "разрешено: категория не блокируется",
         SkipReason::DomainExcluded => "разрешено: домен исключён профилем",
+        SkipReason::UserAllowed => "разрешено: пользовательское правило",
     }
 }
 

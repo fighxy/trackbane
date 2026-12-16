@@ -104,6 +104,8 @@ pub const BALANCED_EXCLUDED_DOMAINS: &[&str] = &[
 pub struct Policy {
     blocked_categories: BTreeSet<String>,
     excluded_domains: HashSet<String>,
+    block_windows_telemetry: bool,
+    block_russian_trackers: bool,
 }
 
 impl Default for Policy {
@@ -113,7 +115,8 @@ impl Default for Policy {
 }
 
 impl Policy {
-    /// Balanced profile: default categories blocked, navigational root domains protected.
+    /// Balanced profile: default categories blocked, navigational root domains protected,
+    /// built-in Windows/Office telemetry list enabled.
     pub fn balanced() -> Self {
         Self {
             blocked_categories: DEFAULT_BLOCKED_CATEGORIES
@@ -124,10 +127,13 @@ impl Policy {
                 .iter()
                 .map(|domain| (*domain).to_owned())
                 .collect(),
+            block_windows_telemetry: true,
+            block_russian_trackers: true,
         }
     }
 
-    /// Strict profile: default categories blocked, no domain exclusions.
+    /// Strict profile: default categories blocked, no domain exclusions, built-in Windows/Office
+    /// telemetry and Russian tracker lists enabled.
     pub fn strict() -> Self {
         Self {
             blocked_categories: DEFAULT_BLOCKED_CATEGORIES
@@ -135,7 +141,31 @@ impl Policy {
                 .map(|category| (*category).to_owned())
                 .collect(),
             excluded_domains: HashSet::new(),
+            block_windows_telemetry: true,
+            block_russian_trackers: true,
         }
+    }
+
+    /// Enable or disable the built-in Russian tracker/counter/adtech host list.
+    pub fn set_russian_trackers_blocking(&mut self, block: bool) -> &mut Self {
+        self.block_russian_trackers = block;
+        self
+    }
+
+    /// Whether the built-in Russian tracker/counter/adtech host list is active.
+    pub fn blocks_russian_trackers(&self) -> bool {
+        self.block_russian_trackers
+    }
+
+    /// Enable or disable the built-in Windows/Office telemetry host list.
+    pub fn set_windows_telemetry_blocking(&mut self, block: bool) -> &mut Self {
+        self.block_windows_telemetry = block;
+        self
+    }
+
+    /// Whether the built-in Windows/Office telemetry host list is active.
+    pub fn blocks_windows_telemetry(&self) -> bool {
+        self.block_windows_telemetry
     }
 
     pub fn block_category(&mut self, key: &str) -> &mut Self {

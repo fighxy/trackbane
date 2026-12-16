@@ -34,6 +34,8 @@ pub enum SkipReason {
     CategoryNotBlocked,
     /// Tracker matched, but the exact domain is excluded by the active profile.
     DomainExcluded,
+    /// The host is explicitly allowed by a user rule (overrides all automatic blocking).
+    UserAllowed,
 }
 
 /// Attribution details for the UI: who owns the tracker and how it is classified.

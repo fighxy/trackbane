@@ -15,6 +15,7 @@ embed-resource = "3.0.12"
 
 [dependencies]
 gpui-kit = "=1.0.0"
+serde_json.workspace = true
 tb-activity.workspace = true
 tb-data.workspace = true
 tb-engine.workspace = true

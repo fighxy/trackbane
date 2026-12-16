@@ -59,6 +59,9 @@ enum Command {
         /// Category to unblock (repeatable), e.g. site_analytics
         #[arg(long = "allow-category")]
         allow_categories: Vec<String>,
+        /// Disable the built-in Windows/Office telemetry host list
+        #[arg(long)]
+        no_windows_telemetry: bool,
         /// Request type for URL filter matching: xhr, script, image, document, ...
         #[arg(long, default_value = "xhr")]
         request_type: String,
@@ -183,6 +186,7 @@ async fn run() -> Result<ExitCode> {
             profile,
             block_categories,
             allow_categories,
+            no_windows_telemetry,
             request_type,
             source_url,
             json,
@@ -198,6 +202,9 @@ async fn run() -> Result<ExitCode> {
             }
             for key in &allow_categories {
                 policy.allow_category(key);
+            }
+            if no_windows_telemetry {
+                policy.set_windows_telemetry_blocking(false);
             }
             let engine = Engine::new(Arc::new(db), policy);
 
@@ -461,5 +468,6 @@ fn describe_skip(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::CategoryNotBlocked => "allowed: category not blocked",
         SkipReason::DomainExcluded => "allowed: domain excluded by profile",
+        SkipReason::UserAllowed => "allowed: user rule",
     }
 }

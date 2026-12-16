@@ -9,17 +9,25 @@ use adblock::request::Request as AdblockRequest;
 use tb_data::{Database, normalize_host};
 
 use crate::policy::Policy;
+use crate::ru_trackers::ru_tracker_match;
+use crate::rules::CustomRules;
+use crate::telemetry::windows_telemetry_match;
 use crate::verdict::{Action, MatchDetails, MatchReason, SkipReason, TrackerInfo, Verdict};
 
 pub struct Engine {
     db: Arc<Database>,
     policy: Policy,
+    rules: CustomRules,
     adblock: AdblockEngine,
     filter_to_pattern: HashMap<String, u32>,
 }
 
 impl Engine {
     pub fn new(db: Arc<Database>, policy: Policy) -> Self {
+        Self::with_rules(db, policy, CustomRules::default())
+    }
+
+    pub fn with_rules(db: Arc<Database>, policy: Policy, rules: CustomRules) -> Self {
         // `debug = true` keeps the original filter text in match results so URL-filter hits
         // can be attributed back to their trackerdb pattern.
         let mut filter_set = FilterSet::new(true);
@@ -42,6 +50,7 @@ impl Engine {
         Self {
             db,
             policy,
+            rules: rules.normalized(),
             adblock,
             filter_to_pattern,
         }
@@ -53,6 +62,11 @@ impl Engine {
 
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    /// User-defined block/allow rules applied by this engine.
+    pub fn custom_rules(&self) -> &CustomRules {
+        &self.rules
     }
 
     pub fn tracker_info(&self, pattern_idx: usize) -> Option<TrackerInfo> {
@@ -101,12 +115,26 @@ impl Engine {
                 other_matches: Vec::new(),
             };
         };
-        let (blocked, allowed) = self.domain_matches(&host);
+        let (blocked, mut allowed) = self.domain_matches(&host);
         if let Some(primary) = blocked {
             return Verdict {
                 query: url.to_owned(),
                 host: Some(host),
                 action: Action::Block,
+                primary: Some(primary),
+                other_matches: allowed,
+            };
+        }
+        // An explicit user allow rule also overrides trackerdb URL filters.
+        if allowed
+            .first()
+            .is_some_and(|details| details.skip_reason == Some(SkipReason::UserAllowed))
+        {
+            let primary = allowed.remove(0);
+            return Verdict {
+                query: url.to_owned(),
+                host: Some(host),
+                action: Action::Allow,
                 primary: Some(primary),
                 other_matches: allowed,
             };
@@ -189,8 +217,82 @@ impl Engine {
     }
 
     /// Returns `(most_specific_blocked_match, allowed_matches)`.
+    ///
+    /// Precedence: user rules (most specific suffix wins) → built-in Windows/Office telemetry
+    /// list (when enabled) → Ghostery trackerdb entries.
     fn domain_matches(&self, host: &str) -> (Option<MatchDetails>, Vec<MatchDetails>) {
+        // 1. User-defined rules override all automatic blocking.
+        if let Some(decision) = self.rules.decision(host) {
+            let tracker = TrackerInfo {
+                pattern_key: if decision.allowed {
+                    "user_allow".to_owned()
+                } else {
+                    "user_block".to_owned()
+                },
+                pattern_name: if decision.allowed {
+                    "Пользовательское разрешение".to_owned()
+                } else {
+                    "Пользовательское правило".to_owned()
+                },
+                category_key: "user_rules".to_owned(),
+                category_name: "Пользовательские правила".to_owned(),
+                organization: None,
+            };
+            let details = MatchDetails {
+                reason: MatchReason::Domain,
+                matched: decision.matched.to_owned(),
+                tracker: Some(tracker),
+                blocked: !decision.allowed,
+                skip_reason: decision.allowed.then_some(SkipReason::UserAllowed),
+            };
+            return if decision.allowed {
+                (None, vec![details])
+            } else {
+                (Some(details), Vec::new())
+            };
+        }
+
         let mut blocked: Option<MatchDetails> = None;
+
+        // 2. Built-in Windows/Office telemetry list.
+        if self.policy.blocks_windows_telemetry() {
+            if let Some(matched) = windows_telemetry_match(host) {
+                blocked = Some(MatchDetails {
+                    reason: MatchReason::Domain,
+                    matched: matched.to_owned(),
+                    tracker: Some(TrackerInfo {
+                        pattern_key: "windows_telemetry".to_owned(),
+                        pattern_name: "Телеметрия Windows / Office".to_owned(),
+                        category_key: "windows_telemetry".to_owned(),
+                        category_name: "Телеметрия Windows".to_owned(),
+                        organization: Some("Microsoft".to_owned()),
+                    }),
+                    blocked: true,
+                    skip_reason: None,
+                });
+            }
+        }
+
+        // 3. Built-in Russian tracker/counter/adtech list.
+        if blocked.is_none() && self.policy.blocks_russian_trackers() {
+            if let Some(matched) = ru_tracker_match(host) {
+                blocked = Some(MatchDetails {
+                    reason: MatchReason::Domain,
+                    matched: matched.to_owned(),
+                    tracker: Some(TrackerInfo {
+                        pattern_key: "ru_trackers".to_owned(),
+                        pattern_name: "Российские трекеры и счётчики".to_owned(),
+                        category_key: "ru_trackers".to_owned(),
+                        category_name: "Российские трекеры".to_owned(),
+                        organization: None,
+                    }),
+                    blocked: true,
+                    skip_reason: None,
+                });
+            }
+        }
+
+        // 4. Ghostery trackerdb entries.
         let mut allowed = Vec::new();
         for found in self.db.lookup_host(host) {
             let Some(tracker) = self.tracker_info(found.pattern_idx) else {
@@ -459,5 +561,155 @@ mod tests {
         // URL filter on a protected root domain still blocks:
         let click = engine.check_url("https://yandex.ru/clck/click?x=1", None, "xhr");
         assert_eq!(click.action, Action::Block);
+
+        // Built-in Windows/Office telemetry list is enabled by default.
+        let telemetry = engine.check_host("v10.events.data.microsoft.com");
+        assert_eq!(telemetry.action, Action::Block);
+        assert_eq!(
+            pattern_key(&telemetry.primary.expect("telemetry match")),
+            Some("windows_telemetry")
+        );
+        assert_eq!(engine.check_host("www.microsoft.com").action, Action::Allow);
+    }
+
+    #[test]
+    fn windows_telemetry_is_blocked_and_configurable() {
+        let engine = Engine::new(sample_db(), Policy::balanced());
+        for host in [
+            "v10.events.data.microsoft.com",
+            "settings-win.data.microsoft.com",
+            "watson.telemetry.microsoft.com",
+            "browser.pipe.aria.microsoft.com",
+            "euc-word-telemetry.officeapps.live.com",
+            "dc.services.visualstudio.com",
+            "feedback.windows.com",
+        ] {
+            let verdict = engine.check_host(host);
+            assert_eq!(verdict.action, Action::Block, "{host} must be blocked");
+            let primary = verdict.primary.expect("telemetry match");
+            assert_eq!(
+                pattern_key(&primary),
+                Some("windows_telemetry"),
+                "{host} attribution"
+            );
+            assert_eq!(primary.skip_reason, None);
+        }
+        for host in [
+            "www.microsoft.com",
+            "windowsupdate.microsoft.com",
+            "login.microsoftonline.com",
+            "www.msftconnecttest.com",
+            "example.com",
+        ] {
+            assert_eq!(
+                engine.check_host(host).action,
+                Action::Allow,
+                "{host} must stay allowed"
+            );
+        }
+
+        let mut policy = Policy::balanced();
+        policy.set_windows_telemetry_blocking(false);
+        let engine = Engine::new(sample_db(), policy);
+        let allowed = engine.check_host("v10.events.data.microsoft.com");
+        assert_eq!(allowed.action, Action::Allow);
+        assert!(allowed.primary.is_none());
+
+        // Strict blocks telemetry by default as well.
+        let strict = Engine::new(sample_db(), Policy::strict());
+        assert_eq!(
+            strict.check_host("v10.events.data.microsoft.com").action,
+            Action::Block
+        );
+    }
+
+    #[test]
+    fn russian_trackers_are_blocked_and_configurable() {
+        let engine = Engine::new(sample_db(), Policy::balanced());
+        for host in [
+            "mc.yandex.ru",
+            "appmetrica.yandex.ru",
+            "yandexmetrica.com",
+            "top.mail.ru",
+            "top-fwz1.mail.ru",
+            "ads.vk.com",
+            "vk-analytics.com",
+            "target.my.com",
+            "mytracker.ru",
+            "counter.yadro.ru",
+            "counter.rambler.ru",
+            "mediascope.net",
+            "soloway.ru",
+            "calltouch.ru",
+            "smi2.tv",
+            "lentainform.com",
+        ] {
+            let verdict = engine.check_host(host);
+            assert_eq!(verdict.action, Action::Block, "{host} must be blocked");
+            let primary = verdict.primary.expect("ru tracker match");
+            assert_eq!(pattern_key(&primary), Some("ru_trackers"), "{host}");
+            assert_eq!(primary.reason, MatchReason::Domain);
+        }
+        for host in [
+            "yandex.ru",
+            "mail.ru",
+            "vk.com",
+            "ok.ru",
+            "yastatic.net",
+            "userapi.com",
+            "example.com",
+        ] {
+            assert_eq!(
+                engine.check_host(host).action,
+                Action::Allow,
+                "{host} must stay allowed"
+            );
+        }
+
+        let mut policy = Policy::balanced();
+        policy.set_russian_trackers_blocking(false);
+        let engine = Engine::new(sample_db(), policy);
+        let allowed = engine.check_host("top.mail.ru");
+        assert_eq!(allowed.action, Action::Allow);
+        assert!(allowed.primary.is_none());
+    }
+
+    #[test]
+    fn custom_user_rules_override_and_use_longest_suffix() {
+        let mut rules = CustomRules::default();
+        rules.add_blocked("tracker.example.com").expect("valid");
+        rules.add_blocked("analytics.google.com").expect("valid");
+        rules.add_allowed("google.com").expect("valid");
+        let engine = Engine::with_rules(sample_db(), Policy::strict(), rules);
+
+        let google = engine.check_host("google.com");
+        assert_eq!(google.action, Action::Allow);
+        assert_eq!(
+            google.primary.expect("allowed match").skip_reason,
+            Some(SkipReason::UserAllowed)
+        );
+
+        let analytics = engine.check_host("analytics.google.com");
+        assert_eq!(analytics.action, Action::Block);
+        assert_eq!(
+            pattern_key(&analytics.primary.expect("blocked match")),
+            Some("user_block")
+        );
+
+        let unknown_sub = engine.check_host("a.tracker.example.com");
+        assert_eq!(unknown_sub.action, Action::Block);
+        let primary = unknown_sub.primary.expect("blocked match");
+        assert_eq!(primary.matched, "tracker.example.com");
+        assert_eq!(primary.reason, MatchReason::Domain);
+
+        let mut allow_rules = CustomRules::default();
+        allow_rules.add_allowed("pixel.example").expect("valid");
+        let engine = Engine::with_rules(sample_db(), Policy::balanced(), allow_rules);
+        let url = engine.check_url("https://pixel.example/p.js", None, "script");
+        assert_eq!(url.action, Action::Allow);
+        assert_eq!(
+            url.primary.expect("allowed match").skip_reason,
+            Some(SkipReason::UserAllowed)
+        );
     }
 }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tb_activity::{CaptureSource, ProcessInfo, RequestEvent};
-use tb_engine::{Action, Engine};
+use tb_engine::{Action, Engine, assess_host};
 use tb_net::dns::{DnsProxy, DnsProxyConfig, DnsProxyEvent};
 use tb_net::tun::{TunProxy, TunProxyConfig};
 use tb_net::tun_win::{self, RouteGuard, WintunConfig, WintunDevice};
@@ -263,15 +263,20 @@ pub fn dns_event_to_request(event: DnsProxyEvent) -> RequestEvent {
 }
 
 fn keep_dns_event(event: &DnsProxyEvent) -> bool {
-    // Forward blocked queries and allowed known trackers; skip every other allowed lookup so
-    // the activity feed is not flooded with ordinary DNS traffic.
-    event.verdict.action == Action::Block
+    // Forward blocked queries and allowed known trackers; skip ordinary allowed lookups so the
+    // activity feed is not flooded with DNS traffic. Unknown allowed hosts that look like
+    // analytics/tracking candidates are kept for the real-time review queue.
+    if event.verdict.action == Action::Block
         || event
             .verdict
             .primary
             .as_ref()
             .and_then(|details| details.tracker.as_ref())
             .is_some()
+    {
+        return true;
+    }
+    event.verdict.primary.is_none() && assess_host(&event.host).is_some()
 }
 
 /// Start protection: DNS filtering proxy on 127.0.0.1:53 + system DNS switch, then TUN/SNI if

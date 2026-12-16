@@ -45,7 +45,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "0.2.3"
+          $version = "0.3.0"
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -104,29 +104,40 @@ jobs:
             dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
           generate_release_notes: true
           body: |
-            Trackbane ${{ github.ref_name }} — устранена петля IPv6 NAT в TUN (высокая нагрузка CPU и памяти).
+            Trackbane ${{ github.ref_name }} — блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил.
 
             Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64, UAC-запрос при запуске приложения).
             Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: convert/check/dns-probe/tun),
             `wintun.dll`, предсобранная база `data/trackerdb.bin`, лицензии.
 
-            Что нового в 0.2.3:
-            - найдена и устранена причина нагрузки 90%+ CPU и роста памяти до гигабайтов: link-local
-              IPv6-запросы Windows DNS (`fe80::1`) попадали в TUN, а IPv6 NAT-сокеты прокси не были
-              зарегистрированы в guard-е и уходили обратно в TUN-адаптер по его `fe80::/64` маршруту —
-              бесконечная цепочка заполняла все ~16k эфемерных портов UDP/TCP, создавая тысячи
-              1,3-МБ TCP-соединений и 64-КБ UDP-буферов;
-            - TUN-прокси теперь обрабатывает только IPv4: любые не-IPv4 пакеты отбрасываются на входе
-              (`ipv6_dropped` в статистике), IPv6 по-прежнему идёт напрямую;
-            - все исходящие TCP/UDP-сокеты прокси (включая IPv6-ветку) биндятся на явный локальный
-              порт и регистрируются до `connect`/`send`; DNS-прокси привязывает upstream-сокеты к
-              физическому интерфейсу (`IP_UNICAST_IF`), чтобы его запросы не ходили через TUN;
-            - ограничения ресурсов TUN: до 1024 TCP-релеев и 2048 UDP-сессий (`rejected` в статистике),
-              буфер UDP-сессии 4 КиБ вместо 64 КиБ, TCP-окно в netstack 128 КиБ на направление
-              вместо ~320 КиБ (память на соединение меньше в 2,5 раза), лимиты счётчиков в логе:
-              `TUN stats: tcp accepted=… relayed=… blocked=… self_loops=… rejected=… active=… |
-              udp datagrams=… self_loops=… quic_dropped=… rejected=… | ipv6_dropped=…`;
-            - сохранены исправления 0.2.1–0.2.2: маршруты через `New-NetRoute -PolicyStore ActiveStore`,
-              файловые логи, лимит строк «Активности» (200).
+            Что нового в 0.3.0:
+            - встроенный список телеметрии Windows и Office (44 правила, включён по умолчанию): `events.data.microsoft.com`
+              (v10/browser/mobile/…), `vortex(-win).data.microsoft.com`, `settings(-win).data.microsoft.com`,
+              `telemetry.microsoft.com`, `watson.*`, `feedback.windows.com`, OneCollect/ARIA (`pipe.aria.microsoft.com`),
+              Application Insights (`dc/in.applicationinsights.*`), Office-телеметрия (`nexus.officeapps.live.com`,
+              `*-telemetry.officeapps.live.com`) и др. Не затрагивает Центр обновления Windows, активацию,
+              вход в учётную запись, Store, NCSI и Defender/SmartScreen; переключается в «Настройках» и «Аналитике»;
+            - встроенный список популярных российских трекеров, счётчиков и adtech (108 правил, включён по умолчанию):
+              Яндекс Метрика/AppMetrica/Директ/AdFox/AdExchange (`mc.yandex.ru/.com`, `appmetrica.yandex.*`,
+              `metrika.yandex.*`, `yandexmetrica.*`, `yabs`, `adfox.yandex.ru`, `clck.yandex.*`), счётчики Mail.ru
+              (`top.mail.ru`, `top-fwz1.mail.ru`, `counter/rating/analytics/trk.mail.ru`), VK Ads/Pixel/MyTarget/MyTracker
+              (`ads.vk.com/.ru`, `pixel.vk.com`, `vk-analytics.com`, `target.my.com`, `mytracker.*`), Рамблер/Ядро/Хотлог/
+              Openstat/Медиаскоп, AdRiver, Soloway, Relap, SMI2, Rutarget, GetIntent, Calltouch, Roistat, Carrot quest
+              и др. Порталы и CDN (`yandex.ru`, `vk.com`, `mail.ru`, `ok.ru`, `yastatic.net`, `userapi.com`) не блокируются;
+              список изучен по публичным RU-блоклистам GitHub (RU AdList, ruadlist-pihole, russian-ads-aggressive) и
+              оформлен как курированная выборка;
+            - эвристики в реальном времени (`tb-engine::heuristics`): неизвестные разрешённые хосты оцениваются по
+              признакам аналитики/слежения в домене и URL (`analytics`, `telemetry`, `track`, `metrics`, `collect`,
+              `pixel`, `counter`, `metrika`, `mytracker`, `adfox`, `mediascope`, `utm_`…), порог 35 баллов;
+            - новая вкладка «Аналитика»: живая очередь подозрительных запросов (риск, признаки, процессы, счётчик,
+              время) с кнопками «Блокировать»/«Разрешить», ручное добавление домена или URL, список пользовательских
+              правил и переключатели встроенных списков; в DNS-режиме в очередь попадают только подозрительные
+              неизвестные хосты (без flooding ленты);
+            - пользовательская база правил `%LOCALAPPDATA%\Trackbane\rules.json` (`blocked`/`allowed`): нормализация
+              доменов/URL, приоритет над встроенными списками и Ghostery, более специфичный суффикс побеждает, при
+              равенстве — разрешение; разрешающее правило отключает и URL-фильтры. Изменения применяются сразу
+              (при активной защите она перезапускается); CLI `trackbane check --no-windows-telemetry`;
+            - сохранены исправления 0.2.1–0.2.3: TUN loop-guard и IPv4-only (петля IPv6 устранена), лимиты ресурсов
+              TUN, маршруты через `New-NetRoute -PolicyStore ActiveStore`, файловые логи.
 
             Требования: Windows 10/11 x64. Подробности и ограничения — в README репозитория.
