@@ -279,10 +279,11 @@ mod tests {
     #[tokio::test]
     async fn sniff_stream_returns_prefix_and_host() {
         let hello = tls_client_hello("mc.yandex.ru");
+        let payload = hello.clone();
         let (mut client, mut server) = tokio::io::duplex(64);
         let writer = tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
-            let _ = client.write_all(&hello).await;
+            let _ = client.write_all(&payload).await;
             // keep the client side open
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
