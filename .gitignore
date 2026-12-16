@@ -1,0 +1,7 @@
+/target
+# Generated artifacts (rebuild with `trackbane convert`)
+data/*.bin
+/dist
+/wintun
+/wintun.zip
+*.pdb

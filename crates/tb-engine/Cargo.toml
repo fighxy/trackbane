@@ -1,0 +1,12 @@
+[package]
+name = "tb-engine"
+description = "Trackbane decision engine: policy, verdicts and URL filter matching"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+adblock.workspace = true
+serde.workspace = true
+tb-data.workspace = true

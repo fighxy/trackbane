@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tb-data",
+    "crates/tb-engine",
+    "crates/tb-activity",
+    "crates/tb-net",
+    "crates/tb-cli",
+    "crates/tb-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+# No default `single-thread` feature: the engine must stay Send + Sync for Tokio.
+adblock = { version = "0.13.7", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
+
+tb-data = { path = "crates/tb-data" }
+tb-engine = { path = "crates/tb-engine" }
+tb-activity = { path = "crates/tb-activity" }
+tb-net = { path = "crates/tb-net" }

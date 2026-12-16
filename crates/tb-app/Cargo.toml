@@ -1,0 +1,19 @@
+[package]
+name = "tb-app"
+description = "Trackbane desktop UI (GPUI + gpui-kit)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "trackbane-ui"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "=1.0.0"
+tb-activity.workspace = true
+tb-data.workspace = true
+tb-engine.workspace = true
+tb-net.workspace = true
+tokio.workspace = true

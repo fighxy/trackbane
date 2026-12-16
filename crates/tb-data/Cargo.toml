@@ -1,0 +1,13 @@
+[package]
+name = "tb-data"
+description = "Trackbane tracker database: Ghostery trackerdb schema, compiler and fast hostname lookup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+postcard.workspace = true

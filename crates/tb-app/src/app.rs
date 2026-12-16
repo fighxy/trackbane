@@ -1,0 +1,1661 @@
+//! Trackbane desktop UI (GPUI + gpui-kit).
+//!
+//! Screens: Dashboard, Processes (per-process blocked/allowed counters + address details),
+//! Activity (recent events), DNS (select / probe / assign resolvers), Settings (policy).
+//! Data comes from the in-memory `ActivityStore` (seeded with synthetic events through the real
+//! engine) and from real OS DNS state via `tb-net`.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use tb_activity::{ActivityStore, AddressSummary, ProcessSummary, RequestRecord};
+use tb_data::Database;
+use tb_engine::{Action, Engine, MatchReason, Policy, SkipReason, TrackerInfo};
+use tb_net::upstreams::{
+    DnsSelection, ResolverCatalog, ResolverEntry, ResolverKind, ResolverProbe,
+    make_custom_resolver, probe_catalog,
+};
+use tb_net::windows::{
+    NetworkAdapter, assign_system_dns, discover_adapters, discover_system_dns, primary_adapter,
+    reset_system_dns,
+};
+
+const BG: u32 = 0x0f1522;
+const BG_SIDEBAR: u32 = 0x0b101b;
+const PANEL: u32 = 0x151d2c;
+const PANEL_2: u32 = 0x1c273a;
+const BORDER: u32 = 0x27344b;
+const TEXT: u32 = 0xe8eef8;
+const MUTED: u32 = 0x8fa0b8;
+const ACCENT: u32 = 0x5b9bff;
+const BLOCK: u32 = 0xff6b7a;
+const ALLOW: u32 = 0x3ecf8e;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Dashboard,
+    Processes,
+    Activity,
+    Dns,
+    Settings,
+}
+
+struct ProbeSummary {
+    ok: bool,
+    details: String,
+}
+
+pub struct AppView {
+    db: Arc<Database>,
+    policy: Policy,
+    runtime: tokio::runtime::Handle,
+    store: ActivityStore,
+    section: Section,
+    selected_process: Option<(String, u32)>,
+    activity_only_blocked: bool,
+
+    // DNS screen
+    system_dns: Vec<IpAddr>,
+    adapters: Vec<NetworkAdapter>,
+    primary_adapter: Option<NetworkAdapter>,
+    selection: DnsSelection,
+    catalog: ResolverCatalog,
+    probes: Vec<ResolverProbe>,
+    dns_busy: bool,
+    dns_message: Option<String>,
+    custom_dns_input: Entity<InputState>,
+
+    db_status: String,
+}
+
+impl AppView {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        db: Arc<Database>,
+        db_status: String,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        let policy = Policy::balanced();
+        let engine = Engine::new(Arc::clone(&db), policy.clone());
+        let store = crate::demo::seed_demo(&engine);
+        let selected_process = store
+            .processes()
+            .first()
+            .map(|process| (process.name.clone(), process.pid));
+
+        let system_dns = discover_system_dns();
+        let adapters = discover_adapters();
+        let primary_adapter = primary_adapter();
+        let selection = DnsSelection::default();
+        let catalog = selection.catalog(&system_dns);
+        let custom_dns_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Свой DNS, например 94.140.14.140"));
+
+        Self {
+            db,
+            policy,
+            runtime,
+            store,
+            section: Section::Dashboard,
+            selected_process,
+            activity_only_blocked: false,
+            system_dns,
+            adapters,
+            primary_adapter,
+            selection,
+            catalog,
+            probes: Vec::new(),
+            dns_busy: false,
+            dns_message: None,
+            custom_dns_input,
+            db_status,
+        }
+    }
+
+    fn refresh_system_network(&mut self) {
+        self.system_dns = discover_system_dns();
+        self.adapters = discover_adapters();
+        self.primary_adapter = primary_adapter();
+        self.catalog = self.selection.catalog(&self.system_dns);
+    }
+
+    fn rebuild_after_policy(&mut self) {
+        let engine = Engine::new(Arc::clone(&self.db), self.policy.clone());
+        let store = crate::demo::seed_demo(&engine);
+        self.selected_process = store
+            .processes()
+            .first()
+            .map(|process| (process.name.clone(), process.pid));
+        self.store = store;
+    }
+
+    // ------------------------------------------------------------------ DNS actions
+
+    fn toggle_resolver(&mut self, id: &str) {
+        if let Some(pos) = self
+            .selection
+            .selected_ids
+            .iter()
+            .position(|item| item == id)
+        {
+            self.selection.selected_ids.remove(pos);
+        } else {
+            self.selection.selected_ids.push(id.to_owned());
+        }
+    }
+
+    fn remove_custom(&mut self, id: &str) {
+        self.selection.custom.retain(|entry| entry.id != id);
+        self.selection.selected_ids.retain(|item| item != id);
+        self.probes.retain(|probe| probe.resolver_id != id);
+        self.catalog = self.selection.catalog(&self.system_dns);
+    }
+
+    fn add_custom(&mut self, value: &str) -> Result<String, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err("Введите IP-адрес DNS-сервера".to_owned());
+        }
+        let ip: IpAddr = trimmed
+            .parse()
+            .map_err(|_| format!("Некорректный IP-адрес: {trimmed}"))?;
+        if self
+            .selection
+            .custom
+            .iter()
+            .any(|entry| entry.addresses.contains(&ip))
+        {
+            return Err("Такой DNS уже добавлен".to_owned());
+        }
+        let entry = make_custom_resolver(format!("Свой DNS ({ip})"), vec![ip]);
+        self.selection.custom.push(entry);
+        self.catalog = self.selection.catalog(&self.system_dns);
+        Ok(format!("Добавлен свой DNS {ip}"))
+    }
+
+    fn start_probe(&mut self, cx: &mut Context<Self>, only_ids: Option<Vec<String>>) {
+        if self.dns_busy {
+            return;
+        }
+        self.dns_busy = true;
+        self.dns_message = None;
+        cx.notify();
+
+        let runtime = self.runtime.clone();
+        let catalog = self.catalog.clone();
+        cx.spawn(async move |this, cx| {
+            let ids = only_ids.clone();
+            let result = runtime
+                .spawn(async move {
+                    probe_catalog(
+                        &catalog,
+                        "example.com",
+                        Duration::from_millis(2500),
+                        ids.as_deref(),
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dns_busy = false;
+                match result {
+                    Ok(probes) => {
+                        if let Some(ids) = &only_ids {
+                            view.probes
+                                .retain(|probe| !ids.iter().any(|id| id == &probe.resolver_id));
+                        } else {
+                            view.probes.clear();
+                        }
+                        view.dns_message = Some(format!(
+                            "Проверка завершена: адресов проверено — {}",
+                            probes.len()
+                        ));
+                        view.probes.extend(probes);
+                    }
+                    Err(err) => {
+                        view.dns_message = Some(format!("Ошибка проверки: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn assign_direct(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.catalog.find(id).cloned() else {
+            self.dns_message = Some("Резолвер не найден".to_owned());
+            cx.notify();
+            return;
+        };
+        if entry.addresses.is_empty() {
+            self.dns_message = Some(format!("У резолвера «{}» нет адресов", entry.name));
+            cx.notify();
+            return;
+        }
+        let Some(adapter) = self.primary_adapter.clone() else {
+            self.dns_message = Some("Не найден активный сетевой адаптер".to_owned());
+            cx.notify();
+            return;
+        };
+        self.run_dns_change(
+            cx,
+            adapter.if_index,
+            entry.addresses.clone(),
+            format!("Назначен DNS «{}»", entry.name),
+            false,
+            adapter.name.clone(),
+        );
+    }
+
+    fn assign_loopback(&mut self, cx: &mut Context<Self>) {
+        let Some(adapter) = self.primary_adapter.clone() else {
+            self.dns_message = Some("Не найден активный сетевой адаптер".to_owned());
+            cx.notify();
+            return;
+        };
+        self.run_dns_change(
+            cx,
+            adapter.if_index,
+            vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            "Назначен DNS Trackbane (127.0.0.1)".to_owned(),
+            false,
+            adapter.name.clone(),
+        );
+    }
+
+    fn reset_dns(&mut self, cx: &mut Context<Self>) {
+        let Some(adapter) = self.primary_adapter.clone() else {
+            self.dns_message = Some("Не найден активный сетевой адаптер".to_owned());
+            cx.notify();
+            return;
+        };
+        self.run_dns_change(
+            cx,
+            adapter.if_index,
+            Vec::new(),
+            "DNS сброшен на автоматический (DHCP)".to_owned(),
+            true,
+            adapter.name.clone(),
+        );
+    }
+
+    fn run_dns_change(
+        &mut self,
+        cx: &mut Context<Self>,
+        if_index: u32,
+        servers: Vec<IpAddr>,
+        label: String,
+        reset: bool,
+        adapter_name: String,
+    ) {
+        if self.dns_busy {
+            return;
+        }
+        self.dns_busy = true;
+        self.dns_message = None;
+        cx.notify();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime
+                .spawn_blocking(move || {
+                    if reset {
+                        reset_system_dns(if_index)
+                    } else {
+                        assign_system_dns(if_index, &servers)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dns_busy = false;
+                match result {
+                    Ok(Ok(())) => {
+                        view.dns_message = Some(format!("{label} · адаптер «{adapter_name}»"));
+                        view.refresh_system_network();
+                    }
+                    Ok(Err(err)) => {
+                        view.dns_message = Some(format!(
+                            "Не удалось изменить DNS (нужны права администратора): {err}"
+                        ));
+                    }
+                    Err(err) => {
+                        view.dns_message = Some(format!("Ошибка фоновой задачи: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn probe_summary(&self, resolver_id: &str) -> Option<ProbeSummary> {
+        let mut probes = self
+            .probes
+            .iter()
+            .filter(|probe| probe.resolver_id == resolver_id);
+        let first = probes.next()?;
+        let mut any_ok = first.ok;
+        let mut best: Option<f64> = if first.ok { first.latency_ms } else { None };
+        let mut errors: Vec<String> = Vec::new();
+        if !first.ok {
+            errors.push(first.detail.clone());
+        }
+        for probe in probes {
+            if probe.ok {
+                any_ok = true;
+                let latency = probe.latency_ms.unwrap_or(f64::MAX);
+                best = Some(match best {
+                    Some(current) => current.min(latency),
+                    None => latency,
+                });
+            } else {
+                errors.push(probe.detail.clone());
+            }
+        }
+        let details = if any_ok {
+            match best {
+                Some(ms) => format!("A-запрос example.com: OK · {ms:.0} мс"),
+                None => "A-запрос example.com: OK".to_owned(),
+            }
+        } else {
+            errors.join("; ")
+        };
+        Some(ProbeSummary {
+            ok: any_ok,
+            details,
+        })
+    }
+
+    // ------------------------------------------------------------------ chrome
+
+    fn nav_item(
+        &self,
+        section: Section,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.section == section;
+        div()
+            .id(SharedString::from(format!("nav-{label}")))
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .bg(rgb(if active { PANEL_2 } else { BG_SIDEBAR }))
+            .text_color(rgb(if active { TEXT } else { MUTED }))
+            .text_sm()
+            .when(active, |el| el.font_semibold())
+            .hover(|style| style.bg(rgb(PANEL_2)).text_color(rgb(TEXT)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.section = section;
+                cx.notify();
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let process_count = self.store.processes().len();
+        div()
+            .flex()
+            .flex_col()
+            .w(px(224.))
+            .h_full()
+            .flex_none()
+            .bg(rgb(BG_SIDEBAR))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .p_3()
+            .gap_1()
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .child(div().text_lg().font_semibold().child("Trackbane"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("блокировка трекеров и телеметрии"),
+                    ),
+            )
+            .child(self.nav_item(Section::Dashboard, "Обзор", cx))
+            .child(self.nav_item(Section::Processes, "Процессы", cx))
+            .child(self.nav_item(Section::Activity, "Активность", cx))
+            .child(self.nav_item(Section::Dns, "DNS", cx))
+            .child(self.nav_item(Section::Settings, "Настройки", cx))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Источник данных"),
+                    )
+                    .child(div().text_sm().font_semibold().child("Демо-события"))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "Заблокировано: {} · процессов: {}",
+                        self.store.total_blocked(),
+                        process_count
+                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Live-поток: TUN/SNI или DNS-прокси"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn main_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let content = match self.section {
+            Section::Dashboard => self.view_dashboard(cx),
+            Section::Processes => self.view_processes(cx),
+            Section::Activity => self.view_activity(cx),
+            Section::Dns => self.view_dns(cx),
+            Section::Settings => self.view_settings(cx),
+        };
+        div()
+            .id("main-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p_6()
+                    .w_full()
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Dashboard
+
+    fn view_dashboard(&self, cx: &mut Context<Self>) -> AnyElement {
+        let processes = self.store.processes();
+        let recent = self.store.recent(8);
+        let stats = div()
+            .flex()
+            .flex_row()
+            .gap_4()
+            .w_full()
+            .child(stat_card(
+                "Заблокировано запросов",
+                self.store.total_blocked().to_string(),
+                BLOCK,
+            ))
+            .child(stat_card(
+                "Разрешено запросов",
+                self.store.total_allowed().to_string(),
+                ALLOW,
+            ))
+            .child(stat_card(
+                "Процессов под наблюдением",
+                processes.len().to_string(),
+                ACCENT,
+            ));
+
+        let mut top_rows: Vec<AnyElement> = Vec::new();
+        if processes.is_empty() {
+            top_rows.push(muted("Пока нет данных о процессах"));
+        }
+        for (index, process) in processes.iter().take(6).enumerate() {
+            top_rows.push(process_row(process, index, false, cx));
+        }
+
+        let mut event_rows: Vec<AnyElement> = Vec::new();
+        if recent.is_empty() {
+            event_rows.push(muted("Событий пока нет"));
+        }
+        for record in &recent {
+            event_rows.push(event_row(record));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(section_header(
+                "Обзор",
+                "Сводка по заблокированным запросам и процессам",
+            ))
+            .child(stats)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_4()
+                    .w_full()
+                    .items_start()
+                    .child(
+                        card()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(div().text_sm().font_semibold().child("Топ процессов"))
+                            .child(div().flex().flex_col().gap_2().w_full().children(top_rows)),
+                    )
+                    .child(
+                        card()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(div().text_sm().font_semibold().child("Последние события"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .w_full()
+                                    .children(event_rows),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(self.db_status.clone()),
+            )
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Processes
+
+    fn view_processes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let processes = self.store.processes();
+
+        let mut left_rows: Vec<AnyElement> = Vec::new();
+        if processes.is_empty() {
+            left_rows.push(muted("Пока нет данных о процессах"));
+        }
+        for (index, process) in processes.iter().enumerate() {
+            let selected = self
+                .selected_process
+                .as_ref()
+                .is_some_and(|(name, pid)| *name == process.name && *pid == process.pid);
+            left_rows.push(process_row(process, index, selected, cx));
+        }
+
+        let details = match &self.selected_process {
+            None => card()
+                .flex_1()
+                .min_w_0()
+                .child(muted("Выберите процесс слева")),
+            Some((name, pid)) => {
+                let summary = processes
+                    .iter()
+                    .find(|process| process.name == *name && process.pid == *pid);
+                let addresses = self.store.addresses(name, *pid);
+                let mut panel = card().flex_1().min_w_0().gap_3();
+                panel = panel
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(div().text_lg().font_semibold().child(name.clone()))
+                            .child(badge(format!("PID {pid}"), ACCENT)),
+                    )
+                    .child(
+                        div().text_xs().text_color(rgb(MUTED)).child(
+                            summary
+                                .and_then(|process| process.exe_path.clone())
+                                .unwrap_or_else(|| {
+                                    "путь к исполняемому файлу неизвестен".to_owned()
+                                }),
+                        ),
+                    );
+                if let Some(summary) = summary {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "Заблокировано: {} · разрешено: {} · уникальных адресов: {} · последняя активность: {}",
+                                summary.blocked,
+                                summary.allowed,
+                                summary.unique_hosts,
+                                format_time_ms(summary.last_seen_ms)
+                            )),
+                    );
+                }
+                panel = panel.child(div().h(px(1.)).w_full().bg(rgb(BORDER)));
+                if addresses.is_empty() {
+                    panel = panel.child(muted("У процесса пока нет адресов"));
+                }
+                for address in &addresses {
+                    panel = panel.child(address_row(address));
+                }
+                panel
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(section_header(
+                "Процессы",
+                "Какой процесс, сколько запросов сделал и по каким адресам",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_4()
+                    .items_start()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .w(px(400.))
+                            .flex_none()
+                            .children(left_rows),
+                    )
+                    .child(details),
+            )
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Activity
+
+    fn view_activity(&self, cx: &mut Context<Self>) -> AnyElement {
+        let records = self.store.recent(400);
+        let filter_label = if self.activity_only_blocked {
+            "Фильтр: только заблокированные"
+        } else {
+            "Фильтр: все запросы"
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for record in &records {
+            if self.activity_only_blocked && record.event.action != Action::Block {
+                continue;
+            }
+            rows.push(event_row(record));
+        }
+        if rows.is_empty() {
+            rows.push(muted("Событий нет"));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(section_header(
+                        "Активность",
+                        "Последние перехваченные запросы (новые сверху)",
+                    ))
+                    .child(action_button(
+                        "activity-filter",
+                        filter_label,
+                        self.activity_only_blocked,
+                        true,
+                        cx,
+                        |this, _cx| {
+                            this.activity_only_blocked = !this.activity_only_blocked;
+                        },
+                    )),
+            )
+            .child(div().flex().flex_col().gap_2().w_full().children(rows))
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------ DNS
+
+    fn view_dns(&self, cx: &mut Context<Self>) -> AnyElement {
+        let adapter_line = match &self.primary_adapter {
+            Some(adapter) => format!(
+                "Адаптер: {} (ifIndex {}) · DNS в системе: {}",
+                adapter.name,
+                adapter.if_index,
+                if adapter.dns_servers.is_empty() {
+                    "—".to_owned()
+                } else {
+                    adapter
+                        .dns_servers
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ),
+            None => "Активный сетевой адаптер не найден".to_owned(),
+        };
+        let upstreams = self.selection.upstreams(&self.system_dns);
+        let upstream_text = if upstreams.is_empty() {
+            "не выбрано (включите резолверы или fallback)".to_owned()
+        } else {
+            upstreams
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" → ")
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for entry in self.catalog.all() {
+            rows.push(self.resolver_row(entry, cx));
+        }
+
+        let probe_all_busy = self.dns_busy;
+        let mut custom_input_line: Vec<AnyElement> = Vec::new();
+        custom_input_line.push(
+            div()
+                .w(px(280.))
+                .child(Input::new(&self.custom_dns_input).cleanable(false)),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(section_header(
+                "DNS",
+                "Выбор, проверка и назначение DNS-резолверов",
+            ))
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("Сеть"))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(adapter_line))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Найдено адаптеров: {}", self.adapters.len())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT))
+                            .child(format!("Upstream-порядок Trackbane DNS: {upstream_text}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .items_center()
+                            .child(action_button(
+                                "dns-probe-all",
+                                "Проверить все",
+                                true,
+                                !probe_all_busy,
+                                cx,
+                                |this, cx| this.start_probe(cx, None),
+                            ))
+                            .child(action_button(
+                                "dns-assign-loopback",
+                                "Назначить Trackbane DNS (127.0.0.1)",
+                                false,
+                                !self.dns_busy,
+                                cx,
+                                |this, cx| this.assign_loopback(cx),
+                            ))
+                            .child(action_button(
+                                "dns-reset",
+                                "Сбросить на DHCP",
+                                false,
+                                !self.dns_busy,
+                                cx,
+                                |this, cx| this.reset_dns(cx),
+                            ))
+                            .when(self.dns_busy, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(ACCENT))
+                                        .child("выполняется..."),
+                                )
+                            }),
+                    )
+                    .when(self.dns_message.is_some(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT))
+                                .child(self.dns_message.clone().unwrap_or_default()),
+                        )
+                    }),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("Резолверы: выбор для upstream и проверка"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Отметьте «Использовать», чтобы включить резолвер в цепочку upstream-ов DNS-прокси Trackbane. Кнопка «Назначить» прописывает DNS напрямую в системе (нужны права администратора)."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(action_button(
+                                "dns-fallbacks",
+                                if self.selection.include_fallbacks {
+                                    "Fallback-резолверы: включены"
+                                } else {
+                                    "Fallback-резолверы: выключены"
+                                },
+                                self.selection.include_fallbacks,
+                                true,
+                                cx,
+                                |this, _cx| {
+                                    this.selection.include_fallbacks = !this.selection.include_fallbacks;
+                                },
+                            )),
+                    )
+                    .child(div().flex().flex_col().gap_2().w_full().children(rows)),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("Добавить свой DNS"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Укажите IP-адрес сервера (IPv4 или IPv6). Он появится в списке выше, его можно выбрать, проверить и назначить."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .children(custom_input_line)
+                            .child(action_button(
+                                "dns-add-custom",
+                                "Добавить",
+                                true,
+                                !self.dns_busy,
+                                cx,
+                                |this, cx| {
+                                    let value = this
+                                        .custom_dns_input
+                                        .read(cx)
+                                        .value(cx)
+                                        .to_string();
+                                    match this.add_custom(&value) {
+                                        Ok(message) => this.dns_message = Some(message),
+                                        Err(message) => this.dns_message = Some(message),
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn resolver_row(&self, entry: &ResolverEntry, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self
+            .selection
+            .selected_ids
+            .iter()
+            .any(|item| item == &entry.id);
+        let probe = self.probe_summary(&entry.id);
+
+        let kind_label = match entry.kind {
+            ResolverKind::System => "система",
+            ResolverKind::Builtin => "встроенный",
+            ResolverKind::Custom => "свой",
+        };
+        let addresses = if entry.addresses.is_empty() {
+            "—".to_owned()
+        } else {
+            entry
+                .addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let toggle_id = entry.id.clone();
+        let probe_id = entry.id.clone();
+        let assign_id = entry.id.clone();
+        let remove_id = entry.id.clone();
+
+        let mut actions: Vec<AnyElement> = Vec::new();
+        actions.push(action_button(
+            SharedString::from(format!("probe-{}", entry.id)),
+            "Проверить",
+            false,
+            !self.dns_busy,
+            cx,
+            move |this, cx| this.start_probe(cx, Some(vec![probe_id.clone()])),
+        ));
+        actions.push(action_button(
+            SharedString::from(format!("assign-{}", entry.id)),
+            "Назначить",
+            false,
+            !self.dns_busy && !entry.addresses.is_empty(),
+            cx,
+            move |this, cx| this.assign_direct(&assign_id, cx),
+        ));
+        if entry.kind == ResolverKind::Custom {
+            actions.push(action_button(
+                SharedString::from(format!("remove-{}", entry.id)),
+                "Удалить",
+                false,
+                true,
+                cx,
+                move |this, _cx| this.remove_custom(&remove_id),
+            ));
+        }
+
+        let probe_line: AnyElement = match probe {
+            Some(summary) => {
+                let color = if summary.ok { ALLOW } else { BLOCK };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(badge(if summary.ok { "OK" } else { "FAIL" }, color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(summary.details),
+                    )
+                    .into_any_element()
+            }
+            None => div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child("не проверялся")
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .p_3()
+            .rounded(px(8.))
+            .bg(rgb(PANEL_2))
+            .border_1()
+            .border_color(rgb(if selected { ACCENT } else { BORDER }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("toggle-{}", entry.id)))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(if selected { ACCENT } else { BORDER }))
+                            .bg(rgb(if selected { ACCENT } else { BG_SIDEBAR }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.toggle_resolver(&toggle_id);
+                                cx.notify();
+                            }))
+                            .when(selected, |el| {
+                                el.child(div().text_xs().text_color(rgb(BG)).child("✓"))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div().text_sm().font_semibold().child(entry.name.clone()),
+                                    )
+                                    .child(badge(kind_label, MUTED))
+                                    .child(div().text_xs().text_color(rgb(TEXT)).child(addresses)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(entry.note.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_none()
+                            .children(actions),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(probe_line),
+            )
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Settings
+
+    fn view_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut category_rows: Vec<AnyElement> = Vec::new();
+        if self.db.categories.is_empty() {
+            category_rows.push(muted("База trackerdb не загружена — категории недоступны"));
+        }
+        for category in &self.db.categories {
+            let key = category.key.clone();
+            let enabled = self.policy.is_category_blocked(&category.key);
+            let handler_key = category.key.clone();
+            category_rows.push(
+                div()
+                    .id(SharedString::from(format!("cat-{}", category.key)))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(rgb(PANEL_2))
+                    .border_1()
+                    .border_color(rgb(if enabled { BLOCK } else { BORDER }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x243149)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        if this.policy.is_category_blocked(&handler_key) {
+                            this.policy.allow_category(&handler_key);
+                        } else {
+                            this.policy.block_category(&handler_key);
+                        }
+                        this.rebuild_after_policy();
+                        cx.notify();
+                    }))
+                    .child(badge(
+                        if enabled {
+                            "блокируется"
+                        } else {
+                            "разрешена"
+                        },
+                        if enabled { BLOCK } else { ALLOW },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_semibold().child(category.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("{} · {}", key, category.description)),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(section_header(
+                "Настройки",
+                "Профиль политики и категории блокировки",
+            ))
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("Профиль политики"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Balanced защищает корневые домены крупных сервисов (google.com, yandex.ru и др.), strict блокирует все домены из trackerdb."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(action_button(
+                                "profile-balanced",
+                                "Balanced",
+                                true,
+                                true,
+                                cx,
+                                |this, _cx| {
+                                    this.policy = Policy::balanced();
+                                    this.rebuild_after_policy();
+                                },
+                            ))
+                            .child(action_button(
+                                "profile-strict",
+                                "Strict",
+                                false,
+                                true,
+                                cx,
+                                |this, _cx| {
+                                    this.policy = Policy::strict();
+                                    this.rebuild_after_policy();
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("Категории трекеров"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Клик по строке включает или выключает блокировку категории; демо-данные пересчитываются движком."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .w_full()
+                            .children(category_rows),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("О приложении"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Trackbane MVP: данные — Ghostery Tracker Database (CC-BY-NC-SA-4.0). Live-перехват: `trackbane.tun` (TUN/SNI) и `trackbane.dns` (DNS-прокси); в этом окне показаны демо-события и реальное состояние DNS Windows."),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(self.db_status.clone())),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(
+                TitleBar::new().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(rgb(TEXT))
+                                .child("Trackbane"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("блокировка трекеров и телеметрии"),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.sidebar(cx))
+                    .child(self.main_panel(cx)),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------- UI helpers
+
+fn card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .rounded(px(12.))
+        .p_4()
+}
+
+fn muted(text: impl Into<SharedString>) -> AnyElement {
+    let text: SharedString = text.into();
+    div()
+        .text_sm()
+        .text_color(rgb(MUTED))
+        .child(text)
+        .into_any_element()
+}
+
+fn badge(label: impl Into<SharedString>, color: u32) -> AnyElement {
+    let label: SharedString = label.into();
+    div()
+        .px_2()
+        .py_1()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(color))
+        .text_color(rgb(color))
+        .text_xs()
+        .font_semibold()
+        .flex_none()
+        .child(label)
+        .into_any_element()
+}
+
+fn section_header(title: &'static str, subtitle: &'static str) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_xl().font_semibold().child(title))
+        .child(div().text_sm().text_color(rgb(MUTED)).child(subtitle))
+        .into_any_element()
+}
+
+fn stat_card(label: &'static str, value: String, color: u32) -> AnyElement {
+    card()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+        .child(
+            div()
+                .text_2xl()
+                .font_semibold()
+                .text_color(rgb(color))
+                .child(value),
+        )
+        .into_any_element()
+}
+
+fn action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    accent: bool,
+    enabled: bool,
+    cx: &mut Context<AppView>,
+    handler: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(if accent { ACCENT } else { BORDER }))
+        .bg(rgb(if accent { 0x1e3a66 } else { PANEL_2 }))
+        .text_color(rgb(if enabled { TEXT } else { MUTED }))
+        .text_sm()
+        .flex_none()
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|style| style.bg(rgb(0x2a3a58)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    handler(this, cx);
+                    cx.notify();
+                }))
+        })
+        .child(label)
+        .into_any_element()
+}
+
+/// One selectable process row (used on Dashboard and Processes screens).
+fn process_row(
+    process: &ProcessSummary,
+    index: usize,
+    selected: bool,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let name = process.name.clone();
+    let pid = process.pid;
+    div()
+        .id(SharedString::from(format!("process-{index}-{pid}")))
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded(px(8.))
+        .bg(rgb(if selected { PANEL_2 } else { PANEL }))
+        .border_1()
+        .border_color(rgb(if selected { ACCENT } else { BORDER }))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(PANEL_2)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+            this.selected_process = Some((name.clone(), pid));
+            this.section = Section::Processes;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .truncate()
+                        .child(process.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .truncate()
+                        .child(format!(
+                            "PID {} · адресов: {} · {}",
+                            process.pid,
+                            process.unique_hosts,
+                            format_time_ms(process.last_seen_ms)
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_none()
+                .child(badge(format!("{} блок", process.blocked), BLOCK))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{} разреш.", process.allowed)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn address_row(address: &AddressSummary) -> AnyElement {
+    let last_action = address.last_action.map(Action::as_str).unwrap_or("-");
+    let last_color = match address.last_action {
+        Some(Action::Block) => BLOCK,
+        Some(Action::Allow) => ALLOW,
+        None => MUTED,
+    };
+    let mut details: Vec<String> = Vec::new();
+    if let Some(matched) = &address.matched {
+        let label = match address.match_reason {
+            Some(MatchReason::Domain) => "домен",
+            Some(MatchReason::UrlFilter) => "фильтр",
+            None => "совпадение",
+        };
+        details.push(format!("{label}: {matched}"));
+    }
+    if let Some(skip) = address.skip_reason {
+        details.push(describe_skip(skip).to_owned());
+    }
+    if !address.ports.is_empty() {
+        let ports: Vec<String> = address.ports.iter().map(u16::to_string).collect();
+        details.push(format!("порты: {}", ports.join(", ")));
+    }
+    if !address.remote_ips.is_empty() {
+        details.push(format!("IP: {}", address.remote_ips.join(", ")));
+    }
+    if !address.sources.is_empty() {
+        let sources: Vec<&str> = address
+            .sources
+            .iter()
+            .map(|source| source.as_str())
+            .collect();
+        details.push(format!("источник: {}", sources.join("+")));
+    }
+    if let Some(url) = &address.last_url {
+        details.push(format!("URL: {url}"));
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .rounded(px(8.))
+        .bg(rgb(PANEL_2))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .child(badge(last_action, last_color))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(address.host.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(BLOCK))
+                        .child(format!("{} блок", address.blocked)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{} разреш.", address.allowed)),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(TEXT))
+                .child(describe_tracker(address.tracker.as_ref())),
+        )
+        .when(!details.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(details.join(" · ")),
+            )
+        })
+        .into_any_element()
+}
+
+fn event_row(record: &RequestRecord) -> AnyElement {
+    let event = &record.event;
+    let action_color = match event.action {
+        Action::Block => BLOCK,
+        Action::Allow => ALLOW,
+    };
+    let mut details: Vec<String> = Vec::new();
+    details.push(describe_tracker(event.tracker.as_ref()));
+    if let Some(matched) = &event.matched {
+        let label = match event.match_reason {
+            Some(MatchReason::Domain) => "домен",
+            Some(MatchReason::UrlFilter) => "фильтр",
+            None => "совпадение",
+        };
+        details.push(format!("{label}: {matched}"));
+    }
+    if let Some(skip) = event.skip_reason {
+        details.push(describe_skip(skip).to_owned());
+    }
+    let mut detail_text = details.join(" · ");
+    if let Some(url) = &event.url {
+        detail_text.push_str(&format!(" · {url}"));
+    } else if let Some(port) = event.port {
+        // For SNI/DNS captures the port is the only transport detail; keep it visible.
+        detail_text.push_str(&format!(" · порт {port}"));
+    }
+    let target = match event.port {
+        Some(port) => format!("{}:{port}", event.host),
+        None => event.host.clone(),
+    };
+
+    div()
+        .id(SharedString::from(format!("event-{}", record.id)))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .rounded(px(8.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format_time_ms(event.timestamp_ms)),
+                )
+                .child(badge(event.action.as_str(), action_color))
+                .child(div().text_sm().font_semibold().child(format!(
+                    "{} (pid {})",
+                    event.process.name, event.process.pid
+                )))
+                .child(div().text_xs().text_color(rgb(MUTED)).child("→"))
+                .child(div().text_sm().flex_1().min_w_0().truncate().child(target))
+                .child(badge(event.source.as_str(), ACCENT)),
+        )
+        .child(div().text_xs().text_color(rgb(MUTED)).child(detail_text))
+        .into_any_element()
+}
+
+fn describe_tracker(tracker: Option<&TrackerInfo>) -> String {
+    match tracker {
+        None => "трекер не определён".to_owned(),
+        Some(tracker) => match &tracker.organization {
+            Some(organization) => format!(
+                "{} [{}] — {}",
+                tracker.pattern_name, tracker.category_key, organization
+            ),
+            None => format!("{} [{}]", tracker.pattern_name, tracker.category_key),
+        },
+    }
+}
+
+fn describe_skip(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::CategoryNotBlocked => "разрешено: категория не блокируется",
+        SkipReason::DomainExcluded => "разрешено: домен исключён профилем",
+    }
+}
+
+fn format_time_ms(timestamp_ms: u64) -> String {
+    let ms = timestamp_ms % 86_400_000;
+    let hours = ms / 3_600_000;
+    let minutes = (ms / 60_000) % 60;
+    let seconds = (ms / 1_000) % 60;
+    let millis = ms % 1_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
+}

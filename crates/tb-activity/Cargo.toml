@@ -1,0 +1,11 @@
+[package]
+name = "tb-activity"
+description = "Trackbane activity store: per-process and per-address counters, recent events, UI snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+tb-engine.workspace = true

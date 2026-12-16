@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+
+jobs:
+  windows:
+    name: Build, test, installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Rustfmt check
+        run: cargo fmt --all -- --check
+
+      - name: Build release
+        run: cargo build --workspace --release --locked
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $version = "0.1.0"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $version = "${{ github.ref_name }}".TrimStart("v")
+          }
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Prepare dist folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\trackbane.exe dist\trackbane.exe
+          Copy-Item target\release\trackbane-ui.exe dist\trackbane-ui.exe
+          Copy-Item LICENSE dist\LICENSE
+          Copy-Item README.md dist\README.md
+          .\dist\trackbane.exe convert data\trackerdb.json -o dist\data\trackerdb.bin --source-version 1.0.992
+
+      - name: Download Wintun (signed wintun.dll)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:WINTUN_URL -OutFile wintun.zip -UseBasicParsing
+          Expand-Archive wintun.zip -DestinationPath wintun -Force
+          Copy-Item "wintun\wintun\bin\amd64\wintun.dll" "dist\wintun.dll"
+          Copy-Item "wintun\wintun\LICENSE.txt" "dist\WINTUN-LICENSE.txt"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $dist = (Resolve-Path dist).Path
+          & $iscc "/DAppVersion=$env:APP_VERSION" "/DSourceDir=$dist" "/DOutputDir=$dist" "installer\trackbane.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Trackbane-Setup-${{ env.APP_VERSION }}
+          path: dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Trackbane ${{ github.ref_name }}
+          files: |
+            dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
+          generate_release_notes: true
+          body: |
+            Trackbane ${{ github.ref_name }} — первый публичный MVP-релиз.
+
+            Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64).
+            Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: check/demo/tun/dns-probe),
+            `wintun.dll`, предсобранная база `data/trackerdb.bin`.
+
+            Требования: Windows 10/11 x64. Для TUN/SNI-режима и смены DNS нужны права администратора.
+            Подробности и ограничения — в README репозитория.
