@@ -45,7 +45,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "0.2.2"
+          $version = "0.2.3"
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -104,21 +104,29 @@ jobs:
             dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
           generate_release_notes: true
           body: |
-            Trackbane ${{ github.ref_name }} — защита от петли маршрутизации TUN и диагностика нагрузки.
+            Trackbane ${{ github.ref_name }} — устранена петля IPv6 NAT в TUN (высокая нагрузка CPU и памяти).
 
             Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64, UAC-запрос при запуске приложения).
             Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: convert/check/dns-probe/tun),
             `wintun.dll`, предсобранная база `data/trackerdb.bin`, лицензии.
 
-            Что нового в 0.2.2:
-            - защита от зацикливания TUN: исходящие сокеты прокси регистрируются до `connect`/`send`;
-              TCP-соединения и UDP-датаграммы, принадлежащие самому Trackbane (PID/зарегистрированный
-              локальный порт), больше не релеятся повторно — бесконечная цепочка релеев и рост памяти
-              (нагрузка 90%+ CPU) исключены;
-            - диагностика в логе каждые 5 секунд: `TUN stats: tcp accepted/relayed/blocked/self_loops/active,
-              udp datagrams/self_loops/quic_dropped`; предупреждение при высокой частоте событий;
-            - UI: в «Активности» отображаются последние 200 строк (магазин хранит 2000), размер батча
-              событий ограничен;
-            - TUN-маршруты через `New-NetRoute -PolicyStore ActiveStore` (из 0.2.1).
+            Что нового в 0.2.3:
+            - найдена и устранена причина нагрузки 90%+ CPU и роста памяти до гигабайтов: link-local
+              IPv6-запросы Windows DNS (`fe80::1`) попадали в TUN, а IPv6 NAT-сокеты прокси не были
+              зарегистрированы в guard-е и уходили обратно в TUN-адаптер по его `fe80::/64` маршруту —
+              бесконечная цепочка заполняла все ~16k эфемерных портов UDP/TCP, создавая тысячи
+              1,3-МБ TCP-соединений и 64-КБ UDP-буферов;
+            - TUN-прокси теперь обрабатывает только IPv4: любые не-IPv4 пакеты отбрасываются на входе
+              (`ipv6_dropped` в статистике), IPv6 по-прежнему идёт напрямую;
+            - все исходящие TCP/UDP-сокеты прокси (включая IPv6-ветку) биндятся на явный локальный
+              порт и регистрируются до `connect`/`send`; DNS-прокси привязывает upstream-сокеты к
+              физическому интерфейсу (`IP_UNICAST_IF`), чтобы его запросы не ходили через TUN;
+            - ограничения ресурсов TUN: до 1024 TCP-релеев и 2048 UDP-сессий (`rejected` в статистике),
+              буфер UDP-сессии 4 КиБ вместо 64 КиБ, TCP-окно в netstack 128 КиБ на направление
+              вместо ~320 КиБ (память на соединение меньше в 2,5 раза), лимиты счётчиков в логе:
+              `TUN stats: tcp accepted=… relayed=… blocked=… self_loops=… rejected=… active=… |
+              udp datagrams=… self_loops=… quic_dropped=… rejected=… | ipv6_dropped=…`;
+            - сохранены исправления 0.2.1–0.2.2: маршруты через `New-NetRoute -PolicyStore ActiveStore`,
+              файловые логи, лимит строк «Активности» (200).
 
             Требования: Windows 10/11 x64. Подробности и ограничения — в README репозитория.

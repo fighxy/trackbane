@@ -307,7 +307,9 @@ pub async fn start_protection(params: StartParams) -> Result<Protection, String>
     let (dns_tx, mut dns_rx) = tokio::sync::mpsc::unbounded_channel::<DnsProxyEvent>();
     let dns_config = DnsProxyConfig::new(upstreams)
         .with_timeout(Duration::from_millis(2500))
-        .with_events(dns_tx);
+        .with_events(dns_tx)
+        // Bind upstream DNS sockets to the physical adapter so they never enter the TUN.
+        .with_bypass_if_index(adapter.if_index);
     let proxy = DnsProxy::new(Arc::clone(&engine), dns_config).map_err(|err| err.to_string())?;
     let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
     let udp_socket = match proxy.bind_udp(listen).await {
@@ -507,15 +509,18 @@ async fn try_start_tun(
             interval.tick().await;
             let stats = tun_stats.snapshot();
             logging::info(format!(
-                "TUN stats: tcp accepted={} relayed={} blocked={} self_loops={} active={} | udp datagrams={} self_loops={} quic_dropped={}",
+                "TUN stats: tcp accepted={} relayed={} blocked={} self_loops={} rejected={} active={} | udp datagrams={} self_loops={} quic_dropped={} rejected={} | ipv6_dropped={}",
                 stats.tcp_accepted,
                 stats.tcp_relayed,
                 stats.tcp_blocked,
                 stats.tcp_self_loops,
+                stats.tcp_rejected,
                 stats.active_tcp,
                 stats.udp_datagrams,
                 stats.udp_self_loops,
-                stats.udp_quic_dropped
+                stats.udp_quic_dropped,
+                stats.udp_rejected,
+                stats.ipv6_dropped
             ));
         }
     }));

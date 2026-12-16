@@ -18,11 +18,16 @@
 //! working); external UDP/443 (QUIC) is dropped by default so browsers fall back to TCP/TLS
 //! where SNI is visible. ICMP echo is answered by the userspace stack.
 //!
-//! Loop protection: outbound sockets created by the proxy itself must leave through the physical
-//! adapter (`IP_UNICAST_IF` on Windows). As a safety net, connections/datagrams owned by this
-//! process (detected by PID for TCP and by the registered outbound local ports for UDP/TCP) are
-//! dropped instead of being relayed, so a misrouted outbound socket can never build an endless
-//! relay chain.
+//! IPv4 only: the TUN route plan does not touch IPv6, and link-local IPv6 packets (for example
+//! Windows DNS Client queries sent from the TUN adapter's own link-local address to `fe80::1`)
+//! are dropped at the input. Relaying IPv6 would loop back into the TUN adapter because its
+//! `fe80::/64` route competes with the physical adapter's link-local route.
+//!
+//! Loop protection: outbound sockets created by the proxy are always bound to an explicit
+//! ephemeral port and registered before `connect`/`send` (and on Windows bound to the physical
+//! adapter via `IP_UNICAST_IF`), so a misrouted outbound socket is dropped instead of being
+//! relayed again. Resource caps bound the number of concurrent TCP relays and UDP sessions and
+//! the per-connection memory usage.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -46,6 +51,19 @@ use crate::windows::connection_process;
 pub const DEFAULT_MTU: usize = 1500;
 pub const DEFAULT_SNIFF_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_UDP_IDLE: Duration = Duration::from_secs(60);
+/// Maximum number of concurrently relayed TCP connections. Bounds memory and protects against
+/// SYN floods: every intercepted connection owns buffers inside the userspace TCP stack.
+pub const DEFAULT_MAX_TCP_CONNECTIONS: usize = 1024;
+/// Maximum number of forwarded UDP sessions. Each session owns a host socket and a receive task,
+/// so an unbounded table would exhaust the OS ephemeral port range.
+pub const DEFAULT_MAX_UDP_SESSIONS: usize = 2048;
+/// Per-direction TCP window (bytes) for intercepted connections inside the userspace stack.
+/// netstack-smoltcp keeps a smoltcp socket buffer and a matching relay ring buffer in each
+/// direction, so one connection uses roughly 4 × this value of memory.
+pub const DEFAULT_TCP_WINDOW_BYTES: u32 = 128 * 1024;
+/// Receive buffer per forwarded UDP session. The TUN MTU is 1500, so 4 KiB covers normal
+/// datagrams without allocating 64 KiB per flow.
+const UDP_RECV_BUFFER_BYTES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct TunProxyConfig {
@@ -64,6 +82,12 @@ pub struct TunProxyConfig {
     /// outbound sockets created by the proxy are bound to it via `IP_UNICAST_IF`; otherwise
     /// they would be routed back into the TUN adapter (routing loop).
     pub bypass_if_index: Option<u32>,
+    /// Upper bound on concurrently relayed TCP connections.
+    pub max_tcp_connections: usize,
+    /// Upper bound on forwarded UDP sessions.
+    pub max_udp_sessions: usize,
+    /// Per-direction TCP window for intercepted connections (see [`DEFAULT_TCP_WINDOW_BYTES`]).
+    pub tcp_window_bytes: u32,
 }
 
 impl Default for TunProxyConfig {
@@ -75,6 +99,9 @@ impl Default for TunProxyConfig {
             sniff_timeout: DEFAULT_SNIFF_TIMEOUT,
             udp_idle: DEFAULT_UDP_IDLE,
             bypass_if_index: None,
+            max_tcp_connections: DEFAULT_MAX_TCP_CONNECTIONS,
+            max_udp_sessions: DEFAULT_MAX_UDP_SESSIONS,
+            tcp_window_bytes: DEFAULT_TCP_WINDOW_BYTES,
         }
     }
 }
@@ -92,10 +119,13 @@ pub struct TunStats {
     tcp_relayed: AtomicU64,
     tcp_blocked: AtomicU64,
     tcp_self_loops: AtomicU64,
+    tcp_rejected: AtomicU64,
     active_tcp: AtomicU64,
     udp_datagrams: AtomicU64,
     udp_self_loops: AtomicU64,
     udp_quic_dropped: AtomicU64,
+    udp_rejected: AtomicU64,
+    ipv6_dropped: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -104,10 +134,13 @@ pub struct TunStatsSnapshot {
     pub tcp_relayed: u64,
     pub tcp_blocked: u64,
     pub tcp_self_loops: u64,
+    pub tcp_rejected: u64,
     pub active_tcp: u64,
     pub udp_datagrams: u64,
     pub udp_self_loops: u64,
     pub udp_quic_dropped: u64,
+    pub udp_rejected: u64,
+    pub ipv6_dropped: u64,
 }
 
 impl TunStats {
@@ -117,10 +150,13 @@ impl TunStats {
             tcp_relayed: self.tcp_relayed.load(Ordering::Relaxed),
             tcp_blocked: self.tcp_blocked.load(Ordering::Relaxed),
             tcp_self_loops: self.tcp_self_loops.load(Ordering::Relaxed),
+            tcp_rejected: self.tcp_rejected.load(Ordering::Relaxed),
             active_tcp: self.active_tcp.load(Ordering::Relaxed),
             udp_datagrams: self.udp_datagrams.load(Ordering::Relaxed),
             udp_self_loops: self.udp_self_loops.load(Ordering::Relaxed),
             udp_quic_dropped: self.udp_quic_dropped.load(Ordering::Relaxed),
+            udp_rejected: self.udp_rejected.load(Ordering::Relaxed),
+            ipv6_dropped: self.ipv6_dropped.load(Ordering::Relaxed),
         }
     }
 }
@@ -222,6 +258,10 @@ impl TunProxy {
             .enable_udp(true)
             .enable_icmp(true)
             .mtu(self.inner.config.mtu)
+            .tcp_recv_buffer_size(self.inner.config.tcp_window_bytes)
+            .tcp_send_buffer_size(self.inner.config.tcp_window_bytes)
+            // Only IPv4 is tunneled; IPv6 stays direct and must never enter the relay.
+            .add_ip_filter_fn(|src, dst| src.is_ipv4() && dst.is_ipv4())
             .build()?;
         if let Some(runner) = runner {
             tokio::spawn(async move {
@@ -231,9 +271,15 @@ impl TunProxy {
         let (mut stack_sink, mut stack_stream) = stack.split();
 
         // TUN -> netstack
+        let input_stats = Arc::clone(&self.inner.stats);
         let mut input_packets = packets_in;
         let input_task = tokio::spawn(async move {
             while let Some(packet) = input_packets.recv().await {
+                // Non-IPv4 packets (IPv6 link-local noise, etc.) are never relayed.
+                if !is_ipv4_packet(&packet) {
+                    input_stats.ipv6_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 if stack_sink.send(packet).await.is_err() {
                     break;
                 }
@@ -288,8 +334,17 @@ impl TunProxy {
     ) {
         let stats = &self.inner.stats;
         stats.tcp_accepted.fetch_add(1, Ordering::Relaxed);
-        stats.active_tcp.fetch_add(1, Ordering::Relaxed);
+        let active = stats.active_tcp.fetch_add(1, Ordering::Relaxed) + 1;
         let _active = ActiveTcpGuard(&stats.active_tcp);
+
+        if active as usize > self.inner.config.max_tcp_connections {
+            stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if !remote_addr.is_ipv4() || !client_addr.is_ipv4() {
+            stats.ipv6_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
 
         // Defence in depth: LAN/link-local destinations are never filtered or blocked, even if
         // a packet reaches the stack despite the bypass routes.
@@ -356,42 +411,38 @@ impl TunProxy {
         let _ = tokio::io::copy_bidirectional(stream, &mut upstream).await;
     }
 
-    /// Connect to the real destination. With `bypass_if_index` set on Windows, the socket is
-    /// bound to the physical interface (`IP_UNICAST_IF`) and registered for loop detection
-    /// before `connect`, so it does not loop back into the TUN adapter.
+    /// Connect to the real destination. The outbound socket is bound to an ephemeral port and
+    /// registered for loop detection before `connect`; with `bypass_if_index` set on Windows it
+    /// is also bound to the physical interface (`IP_UNICAST_IF`), so it does not loop back into
+    /// the TUN adapter.
     async fn open_upstream_tcp(
         &self,
         remote: SocketAddr,
     ) -> std::io::Result<(HostTcpStream, Option<OutboundPortLease>)> {
-        if let Some(if_index) = self.inner.config.bypass_if_index {
-            if remote.is_ipv4() {
-                let socket = socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::STREAM,
-                    Some(socket2::Protocol::TCP),
-                )?;
+        let domain = if remote.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        };
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        if remote.is_ipv4() {
+            if let Some(if_index) = self.inner.config.bypass_if_index {
                 apply_ip_unicast_if(&socket, if_index)?;
-                // Bind an ephemeral port explicitly so the local port is known before connect
-                // and can be registered for loop detection.
-                socket.bind(&socket2::SockAddr::from(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    0,
-                )))?;
-                let local_port = socket
-                    .local_addr()
-                    .ok()
-                    .and_then(|address| address.as_socket())
-                    .map(|address| address.port());
-                socket.set_nonblocking(true)?;
-                let lease = local_port.map(|port| self.inner.register_outbound_port(port));
-                let std_stream: std::net::TcpStream = socket.into();
-                let tcp_socket = TcpSocket::from_std_stream(std_stream);
-                let stream = tcp_socket.connect(remote).await?;
-                return Ok((stream, lease));
             }
         }
-        let stream = HostTcpStream::connect(remote).await?;
-        Ok((stream, None))
+        socket.bind(&socket2::SockAddr::from(unspecified_addr(remote)))?;
+        let local_port = socket
+            .local_addr()
+            .ok()
+            .and_then(|address| address.as_socket())
+            .map(|address| address.port());
+        socket.set_nonblocking(true)?;
+        let lease = local_port.map(|port| self.inner.register_outbound_port(port));
+        let std_stream: std::net::TcpStream = socket.into();
+        let tcp_socket = TcpSocket::from_std_stream(std_stream);
+        let stream = tcp_socket.connect(remote).await?;
+        Ok((stream, lease))
     }
 
     async fn run_udp(self, udp_socket: NetUdpSocket) {
@@ -430,6 +481,10 @@ impl TunProxy {
                     };
                     let stats = &self.inner.stats;
                     stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
+                    if !client_addr.is_ipv4() || !remote_addr.is_ipv4() {
+                        stats.ipv6_dropped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     // Loop guard: a datagram sent by one of our own outbound NAT sockets must
                     // never be forwarded again (that would create an endless session chain).
                     if self.inner.is_outbound_port(client_addr.port()) {
@@ -455,7 +510,7 @@ impl TunProxy {
                     let socket_opt = if let Some(socket) = existing {
                         Some(socket)
                     } else {
-                        match self.open_udp_session_socket(remote_addr).await {
+                        match self.open_udp_session_socket(remote_addr) {
                             Ok((socket, lease)) => {
                                 // Connected socket: only datagrams from `remote_addr` are received.
                                 if socket.connect(remote_addr).await.is_err() {
@@ -463,37 +518,56 @@ impl TunProxy {
                                 } else {
                                     let socket = Arc::new(socket);
                                     let last_used_ms = Arc::new(AtomicU64::new(unix_ms()));
-                                    let reply_tx = reply_tx.clone();
-                                    let idle = self.inner.config.udp_idle;
-                                    let task_socket = Arc::clone(&socket);
-                                    let task_last_used = Arc::clone(&last_used_ms);
-                                    recv_tasks.push(tokio::spawn(async move {
-                                        let mut buf = vec![0u8; 65_535];
-                                        loop {
-                                            match tokio::time::timeout(idle, task_socket.recv(&mut buf)).await {
-                                                Ok(Ok(len)) => {
-                                                    task_last_used.store(unix_ms(), Ordering::Relaxed);
-                                                    // Reply: source = original server, destination = client.
-                                                    let message: UdpMsg =
-                                                        (buf[..len].to_vec(), remote_addr, client_addr);
-                                                    if reply_tx.send(message).await.is_err() {
-                                                        break;
-                                                    }
-                                                }
-                                                _ => break,
-                                            }
-                                        }
-                                    }));
                                     let mut map = sessions.lock().await;
-                                    map.insert(
-                                        key,
-                                        UdpSession {
-                                            socket: Arc::clone(&socket),
-                                            last_used_ms,
-                                            _lease: lease,
-                                        },
-                                    );
-                                    Some(socket)
+                                    if let Some(existing) = map.get(&key) {
+                                        // Another datagram created the same session concurrently.
+                                        existing.last_used_ms.store(unix_ms(), Ordering::Relaxed);
+                                        Some(Arc::clone(&existing.socket))
+                                    } else if map.len() >= self.inner.config.max_udp_sessions {
+                                        stats.udp_rejected.fetch_add(1, Ordering::Relaxed);
+                                        None
+                                    } else {
+                                        let reply_tx = reply_tx.clone();
+                                        let idle = self.inner.config.udp_idle;
+                                        let task_socket = Arc::clone(&socket);
+                                        let task_last_used = Arc::clone(&last_used_ms);
+                                        recv_tasks.push(tokio::spawn(async move {
+                                            let mut buf = vec![0u8; UDP_RECV_BUFFER_BYTES];
+                                            loop {
+                                                match tokio::time::timeout(
+                                                    idle,
+                                                    task_socket.recv(&mut buf),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(len)) => {
+                                                        task_last_used
+                                                            .store(unix_ms(), Ordering::Relaxed);
+                                                        // Reply: source = original server, destination = client.
+                                                        let message: UdpMsg = (
+                                                            buf[..len].to_vec(),
+                                                            remote_addr,
+                                                            client_addr,
+                                                        );
+                                                        if reply_tx.send(message).await.is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    Ok(Err(_)) => break,
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                        }));
+                                        map.insert(
+                                            key,
+                                            UdpSession {
+                                                socket: Arc::clone(&socket),
+                                                last_used_ms,
+                                                _lease: lease,
+                                            },
+                                        );
+                                        Some(socket)
+                                    }
                                 }
                             }
                             Err(_) => None,
@@ -511,48 +585,53 @@ impl TunProxy {
         writer_task.abort();
     }
 
-    /// Create an outbound UDP socket bound to the physical interface (when configured) and
-    /// registered for loop detection.
-    async fn open_udp_session_socket(
+    /// Create an outbound UDP socket, bound to an explicit ephemeral port and registered for
+    /// loop detection (and to the physical interface on Windows when configured).
+    fn open_udp_session_socket(
         &self,
         remote: SocketAddr,
     ) -> std::io::Result<(HostUdpSocket, Option<OutboundPortLease>)> {
-        if let Some(if_index) = self.inner.config.bypass_if_index {
-            if remote.is_ipv4() {
-                let socket = socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    Some(socket2::Protocol::UDP),
-                )?;
+        let domain = if remote.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        };
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        if remote.is_ipv4() {
+            if let Some(if_index) = self.inner.config.bypass_if_index {
                 apply_ip_unicast_if(&socket, if_index)?;
-                socket.bind(&socket2::SockAddr::from(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    0,
-                )))?;
-                let local_port = socket
-                    .local_addr()
-                    .ok()
-                    .and_then(|address| address.as_socket())
-                    .map(|address| address.port());
-                socket.set_nonblocking(true)?;
-                let lease = local_port.map(|port| self.inner.register_outbound_port(port));
-                let std_socket: std::net::UdpSocket = socket.into();
-                let udp = HostUdpSocket::from_std(std_socket)?;
-                return Ok((udp, lease));
             }
         }
-        let bind_addr = if remote.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        };
-        Ok((HostUdpSocket::bind(bind_addr).await?, None))
+        socket.bind(&socket2::SockAddr::from(unspecified_addr(remote)))?;
+        let local_port = socket
+            .local_addr()
+            .ok()
+            .and_then(|address| address.as_socket())
+            .map(|address| address.port());
+        socket.set_nonblocking(true)?;
+        let lease = local_port.map(|port| self.inner.register_outbound_port(port));
+        let std_socket: std::net::UdpSocket = socket.into();
+        let udp = HostUdpSocket::from_std(std_socket)?;
+        Ok((udp, lease))
+    }
+}
+
+fn is_ipv4_packet(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|byte| byte >> 4 == 4)
+}
+
+fn unspecified_addr(remote: SocketAddr) -> SocketAddr {
+    if remote.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     }
 }
 
 /// `IP_UNICAST_IF`: MSDN requires the interface index in network byte order.
 #[cfg(windows)]
-fn apply_ip_unicast_if(socket: &socket2::Socket, if_index: u32) -> std::io::Result<()> {
+pub(crate) fn apply_ip_unicast_if(socket: &socket2::Socket, if_index: u32) -> std::io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
         IP_UNICAST_IF, IPPROTO_IP, SOCKET_ERROR, setsockopt,
@@ -578,7 +657,10 @@ fn apply_ip_unicast_if(socket: &socket2::Socket, if_index: u32) -> std::io::Resu
 }
 
 #[cfg(not(windows))]
-fn apply_ip_unicast_if(_socket: &socket2::Socket, _if_index: u32) -> std::io::Result<()> {
+pub(crate) fn apply_ip_unicast_if(
+    _socket: &socket2::Socket,
+    _if_index: u32,
+) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -587,4 +669,26 @@ fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_ipv4_packet_checks_version_nibble() {
+        assert!(is_ipv4_packet(&[0x45, 0, 0, 0]));
+        assert!(!is_ipv4_packet(&[0x60, 0, 0, 0]));
+        assert!(!is_ipv4_packet(&[]));
+    }
+
+    #[test]
+    fn default_config_has_bounded_resources() {
+        let config = TunProxyConfig::default();
+        assert_eq!(config.max_tcp_connections, DEFAULT_MAX_TCP_CONNECTIONS);
+        assert_eq!(config.max_udp_sessions, DEFAULT_MAX_UDP_SESSIONS);
+        assert_eq!(config.tcp_window_bytes, DEFAULT_TCP_WINDOW_BYTES);
+        assert!(config.max_udp_sessions < 4096);
+        assert!(config.tcp_window_bytes <= 256 * 1024);
+    }
 }

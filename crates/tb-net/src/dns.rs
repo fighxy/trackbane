@@ -22,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::bypass::is_local_name;
+use crate::tun::apply_ip_unicast_if;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsTransport {
@@ -50,6 +51,9 @@ pub struct DnsProxyConfig {
     pub timeout: Duration,
     /// Optional sink for query decisions.
     pub events: Option<UnboundedSender<DnsProxyEvent>>,
+    /// Physical adapter interface index. When set on Windows, upstream sockets are bound to it
+    /// via `IP_UNICAST_IF` so DNS queries do not enter the TUN adapter (and its NAT).
+    pub bypass_if_index: Option<u32>,
 }
 
 impl DnsProxyConfig {
@@ -58,6 +62,7 @@ impl DnsProxyConfig {
             upstreams,
             timeout: Duration::from_millis(2500),
             events: None,
+            bypass_if_index: None,
         }
     }
 
@@ -68,6 +73,11 @@ impl DnsProxyConfig {
 
     pub fn with_events(mut self, events: UnboundedSender<DnsProxyEvent>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    pub fn with_bypass_if_index(mut self, if_index: u32) -> Self {
+        self.bypass_if_index = Some(if_index);
         self
     }
 }
@@ -97,6 +107,7 @@ struct Inner {
     upstreams: Vec<SocketAddr>,
     timeout: Duration,
     events: Option<UnboundedSender<DnsProxyEvent>>,
+    bypass_if_index: Option<u32>,
 }
 
 impl DnsProxy {
@@ -110,6 +121,7 @@ impl DnsProxy {
                 upstreams: config.upstreams,
                 timeout: config.timeout,
                 events: config.events,
+                bypass_if_index: config.bypass_if_index,
             }),
         })
     }
@@ -233,7 +245,13 @@ impl DnsProxy {
 
     async fn forward_udp(&self, packet: &[u8]) -> Option<Vec<u8>> {
         for upstream in &self.inner.upstreams {
-            if let Some(response) = query_upstream_udp(packet, *upstream, self.inner.timeout).await
+            if let Some(response) = query_upstream_udp(
+                packet,
+                *upstream,
+                self.inner.timeout,
+                self.inner.bypass_if_index,
+            )
+            .await
             {
                 return Some(response);
             }
@@ -243,7 +261,13 @@ impl DnsProxy {
 
     async fn forward_tcp(&self, packet: &[u8]) -> Option<Vec<u8>> {
         for upstream in &self.inner.upstreams {
-            if let Some(response) = query_upstream_tcp(packet, *upstream, self.inner.timeout).await
+            if let Some(response) = query_upstream_tcp(
+                packet,
+                *upstream,
+                self.inner.timeout,
+                self.inner.bypass_if_index,
+            )
+            .await
             {
                 return Some(response);
             }
@@ -284,14 +308,26 @@ async fn query_upstream_udp(
     packet: &[u8],
     upstream: SocketAddr,
     timeout: Duration,
+    bypass_if_index: Option<u32>,
 ) -> Option<Vec<u8>> {
     let future = async {
-        let bind_addr = if upstream.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        let socket = match bypass_if_index {
+            Some(if_index) if upstream.is_ipv4() => match bind_udp_bypassing_tun(if_index) {
+                Some(socket) => socket,
+                None => {
+                    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                    UdpSocket::bind(bind_addr).await.ok()?
+                }
+            },
+            _ => {
+                let bind_addr = if upstream.is_ipv4() {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                } else {
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                };
+                UdpSocket::bind(bind_addr).await.ok()?
+            }
         };
-        let socket = UdpSocket::bind(bind_addr).await.ok()?;
         socket.connect(upstream).await.ok()?;
         socket.send(packet).await.ok()?;
         let mut buf = vec![0u8; 65_535];
@@ -306,13 +342,65 @@ async fn query_upstream_udp(
     tokio::time::timeout(timeout, future).await.ok().flatten()
 }
 
+/// Best-effort: bind an upstream UDP socket to the physical adapter. Returns `None` when the
+/// interface binding is unavailable so the caller can fall back to a regular wildcard bind.
+fn bind_udp_bypassing_tun(if_index: u32) -> Option<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .ok()?;
+    apply_ip_unicast_if(&socket, if_index).ok()?;
+    socket
+        .bind(&socket2::SockAddr::from(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            0,
+        )))
+        .ok()?;
+    socket.set_nonblocking(true).ok()?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket).ok()
+}
+
+/// Best-effort: create a TCP socket bound to the physical adapter with a known ephemeral port.
+/// Returns `None` when socket setup fails so the caller can fall back to a regular connect.
+fn tcp_stream_bypassing_tun(if_index: u32) -> Option<std::net::TcpStream> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .ok()?;
+    apply_ip_unicast_if(&socket, if_index).ok()?;
+    socket
+        .bind(&socket2::SockAddr::from(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            0,
+        )))
+        .ok()?;
+    socket.set_nonblocking(true).ok()?;
+    Some(socket.into())
+}
+
 async fn query_upstream_tcp(
     packet: &[u8],
     upstream: SocketAddr,
     timeout: Duration,
+    bypass_if_index: Option<u32>,
 ) -> Option<Vec<u8>> {
     let future = async {
-        let mut stream = TcpStream::connect(upstream).await.ok()?;
+        let bound_stream = match bypass_if_index {
+            Some(if_index) if upstream.is_ipv4() => tcp_stream_bypassing_tun(if_index),
+            _ => None,
+        };
+        let mut stream = match bound_stream {
+            Some(std_stream) => {
+                let tcp_socket = tokio::net::TcpSocket::from_std_stream(std_stream);
+                tcp_socket.connect(upstream).await.ok()?
+            }
+            None => TcpStream::connect(upstream).await.ok()?,
+        };
         let len = u16::try_from(packet.len()).ok()?;
         let mut framed = Vec::with_capacity(2 + packet.len());
         framed.extend_from_slice(&len.to_be_bytes());
@@ -407,6 +495,17 @@ mod tests {
             .expect("response timeout")
             .expect("recv response");
         Message::from_vec(&buf[..len]).expect("parse response")
+    }
+
+    #[test]
+    fn bypass_if_index_is_stored_in_config() {
+        let config = DnsProxyConfig::new(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            53,
+        )])
+        .with_bypass_if_index(42);
+        let proxy = DnsProxy::new(sample_engine(), config).expect("proxy config");
+        assert_eq!(proxy.inner.bypass_if_index, Some(42));
     }
 
     #[tokio::test]
