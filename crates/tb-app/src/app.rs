@@ -1533,7 +1533,8 @@ impl AppView {
                         item.signals.join(", "),
                         processes,
                         format_time_ms(item.last_seen_ms)
-                    ))),
+                    )))
+                    .into_any_element(),
             );
         }
 
