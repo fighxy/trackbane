@@ -226,6 +226,14 @@ mod imp {
         entries: Vec<RouteEntry>,
     }
 
+    impl Drop for RouteGuard {
+        fn drop(&mut self) {
+            for entry in &self.entries {
+                delete_route(entry);
+            }
+        }
+    }
+
     /// Add routes from the plan. On any failure the already added routes are rolled back.
     pub fn apply_routes(entries: Vec<RouteEntry>) -> Result<RouteGuard, TunError> {
         let mut guard = RouteGuard {
