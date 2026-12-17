@@ -8,12 +8,15 @@
 //! Administrator rights allow it. Live events from both proxies are recorded into the
 //! in-memory activity store and shown on the Dashboard / Processes / Activity screens.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::AnyWindowHandle;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{Input, InputState};
@@ -38,6 +41,10 @@ use tokio::sync::mpsc;
 use crate::logging;
 use crate::protection::{Protection, StartParams, recover_stale_dns, start_protection};
 use crate::rules::{load_rules, rules_file_path, save_rules};
+use crate::settings::{UiSettings, load_settings, save_settings};
+use crate::tray::{
+    TrayCommand, TrayHandle, hide_window, post_close, show_window, start_tray, window_hwnd,
+};
 
 const BG: u32 = 0x0f1522;
 const BG_SIDEBAR: u32 = 0x0b101b;
@@ -101,6 +108,15 @@ pub struct AppView {
     rules_message: Option<String>,
     rule_input: Entity<InputState>,
 
+    // System tray / UI settings
+    ui_settings: UiSettings,
+    settings_message: Option<String>,
+    minimize_to_tray: Rc<Cell<bool>>,
+    allow_close: Rc<Cell<bool>>,
+    main_hwnd: isize,
+    window_handle: AnyWindowHandle,
+    tray: Option<TrayHandle>,
+
     // Protection
     protection: Option<Protection>,
     protection_busy: bool,
@@ -152,6 +168,48 @@ impl AppView {
         let rule_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Домен: analytics.example.com"));
 
+        let (ui_settings, settings_message) = load_settings();
+        let (tray, tray_rx) = start_tray();
+        let minimize_to_tray = Rc::new(Cell::new(ui_settings.minimize_to_tray_on_close));
+        let allow_close = Rc::new(Cell::new(false));
+        let main_hwnd = window_hwnd(window).unwrap_or(0);
+        let window_handle = window.window_handle();
+
+        // Closing the main window hides it to the tray while protection stays active. A real
+        // exit (tray → «Выход») sets `allow_close` and posts WM_CLOSE again.
+        {
+            let minimize_flag = Rc::clone(&minimize_to_tray);
+            let allow_flag = Rc::clone(&allow_close);
+            window.on_window_should_close(&*cx, move |window, _app| {
+                if allow_flag.get() {
+                    return true;
+                }
+                if minimize_flag.get() {
+                    if let Some(hwnd) = window_hwnd(window) {
+                        logging::info(
+                            "window close requested: hiding to tray (protection keeps running)",
+                        );
+                        hide_window(hwnd);
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        if let Some(mut tray_rx) = tray_rx {
+            cx.spawn(async move |this, cx| {
+                while let Some(command) = tray_rx.recv().await {
+                    if this
+                        .update(cx, |view, cx| view.handle_tray_command(command, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         Self {
             db,
             policy,
@@ -165,6 +223,13 @@ impl AppView {
             custom_rules,
             rules_message,
             rule_input,
+            ui_settings,
+            settings_message,
+            minimize_to_tray,
+            allow_close,
+            main_hwnd,
+            window_handle,
+            tray,
             protection: None,
             protection_busy: false,
             status_message,
@@ -352,6 +417,67 @@ impl AppView {
     fn clear_history(&mut self, cx: &mut Context<Self>) {
         self.store = ActivityStore::new(HISTORY_CAPACITY);
         self.selected_process = None;
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------ System tray
+
+    fn handle_tray_command(&mut self, command: TrayCommand, cx: &mut Context<Self>) {
+        match command {
+            TrayCommand::ShowWindow => self.show_main_window(cx),
+            TrayCommand::ToggleProtection => {
+                logging::info("tray: toggle protection requested");
+                self.toggle_protection(cx);
+                cx.notify();
+            }
+            TrayCommand::Exit => self.exit_from_tray(cx),
+        }
+    }
+
+    fn show_main_window(&mut self, cx: &mut Context<Self>) {
+        logging::info("tray: showing main window");
+        if self.main_hwnd != 0 {
+            show_window(self.main_hwnd);
+        }
+        let handle = self.window_handle;
+        cx.spawn(async move |_this, cx| {
+            let _ = handle.update(cx, |_, window, _| {
+                window.activate_window();
+                window.refresh();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn exit_from_tray(&mut self, cx: &mut Context<Self>) {
+        logging::info("tray: exit requested");
+        self.allow_close.set(true);
+        if self.main_hwnd != 0 {
+            post_close(self.main_hwnd);
+        } else {
+            cx.quit();
+        }
+    }
+
+    fn toggle_minimize_to_tray(&mut self, cx: &mut Context<Self>) {
+        let next = !self.minimize_to_tray.get();
+        self.minimize_to_tray.set(next);
+        self.ui_settings.minimize_to_tray_on_close = next;
+        match save_settings(&self.ui_settings) {
+            Ok(()) => {
+                self.settings_message = Some(if next {
+                    "Закрытие окна сворачивает Trackbane в трей".to_owned()
+                } else {
+                    "Закрытие окна завершает Trackbane".to_owned()
+                });
+                logging::info(format!("ui setting minimize_to_tray_on_close={next}"));
+            }
+            Err(err) => {
+                logging::error(format!("settings save failed: {err}"));
+                self.settings_message = Some(format!("Не удалось сохранить настройки: {err}"));
+            }
+        }
         cx.notify();
     }
 
@@ -2219,6 +2345,46 @@ impl AppView {
                 card()
                     .w_full()
                     .gap_2()
+                    .child(div().text_sm().font_semibold().child("Системный трей"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("При закрытии окна (X) Trackbane скрывается в системный трей и продолжает работать: защита, DNS-прокси и TUN/SNI остаются активными. Значок в трее: левый клик — открыть окно, правый клик — меню («Открыть Trackbane», «Включить / выключить защиту», «Выход»)."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(action_button(
+                                "toggle-minimize-to-tray",
+                                if self.minimize_to_tray.get() {
+                                    "При закрытии окна сворачивать в трей: включено"
+                                } else {
+                                    "При закрытии окна сворачивать в трей: выключено"
+                                },
+                                self.minimize_to_tray.get(),
+                                true,
+                                cx,
+                                |this, cx| this.toggle_minimize_to_tray(cx),
+                            ))
+                            .when(self.settings_message.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(WARN))
+                                        .child(self.settings_message.clone().unwrap_or_default()),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
                     .child(div().text_sm().font_semibold().child("Логи"))
                     .child(
                         div()
@@ -2291,6 +2457,9 @@ impl Drop for AppView {
         logging::info(
             "application shutting down (window closed, installer Restart Manager, or OS session end)",
         );
+        if let Some(mut tray) = self.tray.take() {
+            tray.shutdown();
+        }
         // Protection's Drop restores DNS, removes TUN routes and stops the Wintun session.
         self.protection.take();
     }

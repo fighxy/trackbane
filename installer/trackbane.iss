@@ -3,7 +3,7 @@
 ;   ISCC.exe /DAppVersion=0.1.0 /DSourceDir=<abs path to dist> /DOutputDir=<abs path to dist> installer\trackbane.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.3.3"
+  #define AppVersion "0.4.0"
 #endif
 
 #ifndef SourceDir

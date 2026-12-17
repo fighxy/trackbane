@@ -45,7 +45,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "0.3.3"
+          $version = "0.4.0"
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -104,11 +104,18 @@ jobs:
             dist/Trackbane-Setup-${{ env.APP_VERSION }}.exe
           generate_release_notes: true
           body: |
-            Trackbane ${{ github.ref_name }} — блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил (0.3.3: добавлен `apptracer.ru`; 0.3.2: явная запись штатного завершения в лог; 0.3.1: `yastatic.net` исключён в профиле balanced).
+            Trackbane ${{ github.ref_name }} — работа в системном трее при закрытии окна, блокировка телеметрии Windows, российских трекеров и счётчиков, live-аналитика и пользовательская база правил.
 
             Установщик: `Trackbane-Setup-${{ env.APP_VERSION }}.exe` (Windows x64, UAC-запрос при запуске приложения).
             Внутри: `trackbane-ui.exe` (GPUI-интерфейс), `trackbane.exe` (CLI: convert/check/dns-probe/tun),
             `wintun.dll`, предсобранная база `data/trackerdb.bin`, лицензии.
+
+            Что нового в 0.4.0:
+            - системный трей: закрытие основного окна (X / Alt+F4) скрывает Trackbane в трей, приложение продолжает работать — защита, DNS-прокси и TUN/SNI остаются активными, события продолжают поступать;
+            - значок в трее (собственный поток с hidden-window и `Shell_NotifyIconW`; для elevated-процесса разрешены callback-сообщения через `ChangeWindowMessageFilterEx`, поддержано восстановление значка после перезапуска Explorer через `TaskbarCreated`): левый клик — показать и активировать окно, правый клик — меню «Открыть Trackbane», «Включить / выключить защиту», «Выход»;
+            - «Выход» из трея — штатное завершение: окно закрывается по-настоящему, `AppView::drop` восстанавливает DNS, снимает маршруты TUN, останавливает Wintun и удаляет значок трея; завершение сеанса Windows и закрытие установщиком (Restart Manager) работают как раньше;
+            - переключатель в «Настройках» → «Системный трей»: «При закрытии окна сворачивать в трей» (по умолчанию включено; хранится в `%LOCALAPPDATA%\Trackbane\settings.json`); при выключенном переключателе закрытие окна завершает приложение;
+            - логирование операций трея (`tray icon started`, `window close requested: hiding to tray`, `tray: showing main window`, `tray: exit requested`).
 
             Что нового в 0.3.3:
             - в список российских трекеров и счётчиков добавлен `apptracer.ru` (Tracer от VK — SDK сбора ошибок, профилирования и телеметрии мобильных приложений; эндпоинт `sdk-api.apptracer.ru`, 109 правил);

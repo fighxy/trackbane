@@ -5,6 +5,8 @@ mod db;
 mod logging;
 mod protection;
 mod rules;
+mod settings;
+mod tray;
 
 use std::path::PathBuf;
 use std::sync::Arc;
