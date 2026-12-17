@@ -3,9 +3,11 @@
 mod app;
 mod db;
 mod logging;
+mod profile;
 mod protection;
 mod rules;
 mod settings;
+mod stats;
 mod tray;
 
 use std::path::PathBuf;

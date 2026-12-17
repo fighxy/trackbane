@@ -6888,7 +6888,7 @@ dependencies = [
 
 [[package]]
 name = "tb-activity"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "tb-engine",
@@ -6896,7 +6896,7 @@ dependencies = [
 
 [[package]]
 name = "tb-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "embed-resource",
  "gpui-kit",
@@ -6913,7 +6913,7 @@ dependencies = [
 
 [[package]]
 name = "tb-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6927,7 +6927,7 @@ dependencies = [
 
 [[package]]
 name = "tb-data"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "postcard",
  "serde",
@@ -6937,7 +6937,7 @@ dependencies = [
 
 [[package]]
 name = "tb-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "adblock",
  "serde",
@@ -6946,7 +6946,7 @@ dependencies = [
 
 [[package]]
 name = "tb-net"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "futures",
  "hickory-proto",

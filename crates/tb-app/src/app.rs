@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::AnyWindowHandle;
 use gpui_kit::base::StyledExt as _;
@@ -39,9 +39,14 @@ use tb_net::windows::{
 use tokio::sync::mpsc;
 
 use crate::logging;
+use crate::profile::{HardwareProfile, load_or_refresh_profile, profile_file_path};
 use crate::protection::{Protection, StartParams, recover_stale_dns, start_protection};
 use crate::rules::{load_rules, rules_file_path, save_rules};
 use crate::settings::{UiSettings, load_settings, save_settings};
+use crate::stats::{
+    StatsPeriod, TrackerStats, decode_export, exports_dir, latest_export_path, load_stats,
+    local_today_days, save_stats, today_key, unix_ms_now, write_export,
+};
 use crate::tray::{
     TrayCommand, TrayHandle, hide_window, post_close, show_window, start_tray, window_hwnd,
 };
@@ -71,6 +76,7 @@ enum Section {
     Processes,
     Activity,
     Analytics,
+    Stats,
     Dns,
     Settings,
 }
@@ -116,6 +122,15 @@ pub struct AppView {
     main_hwnd: isize,
     window_handle: AnyWindowHandle,
     tray: Option<TrayHandle>,
+
+    // Local device profile and blocked-tracker statistics
+    profile: HardwareProfile,
+    stats: TrackerStats,
+    stats_period: StatsPeriod,
+    stats_dirty: bool,
+    last_stats_save: Option<Instant>,
+    stats_message: Option<String>,
+    stats_import_input: Entity<InputState>,
 
     // Protection
     protection: Option<Protection>,
@@ -167,6 +182,14 @@ impl AppView {
             .new(|cx| InputState::new(window, cx).placeholder("Свой DNS, например 94.140.14.140"));
         let rule_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Домен: analytics.example.com"));
+        let stats_import_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Путь к файлу экспорта (пусто — последний экспорт)")
+        });
+
+        let (profile, profile_message) = load_or_refresh_profile();
+        let (stats, stats_load_message) = load_stats();
+        let stats_message = profile_message.or(stats_load_message);
 
         let (ui_settings, settings_message) = load_settings();
         let (tray, tray_rx) = start_tray();
@@ -230,6 +253,13 @@ impl AppView {
             main_hwnd,
             window_handle,
             tray,
+            profile,
+            stats,
+            stats_period: StatsPeriod::Week,
+            stats_dirty: false,
+            last_stats_save: None,
+            stats_message,
+            stats_import_input,
             protection: None,
             protection_busy: false,
             status_message,
@@ -284,6 +314,16 @@ impl AppView {
     /// Feed a live event into the analytics review queue: unknown, allowed hosts matching the
     /// heuristics are collected; hosts that become known/blocked/user-allowed are removed.
     fn observe_event(&mut self, event: &RequestEvent) {
+        if event.action == Action::Block {
+            let day = today_key();
+            self.stats.record_blocked(
+                &day,
+                event.timestamp_ms,
+                &event.host,
+                event.tracker.as_ref(),
+            );
+            self.stats_dirty = true;
+        }
         if event.action == Action::Block || event.tracker.is_some() {
             self.suspicious.remove(&event.host);
             return;
@@ -481,6 +521,125 @@ impl AppView {
         cx.notify();
     }
 
+    // ------------------------------------------------------------------ Statistics
+
+    fn flush_stats(&mut self) {
+        if !self.stats_dirty {
+            return;
+        }
+        self.last_stats_save = Some(Instant::now());
+        match save_stats(&self.stats) {
+            Ok(()) => {
+                self.stats_dirty = false;
+            }
+            Err(err) => {
+                logging::error(format!("stats save failed: {err}"));
+            }
+        }
+    }
+
+    fn maybe_save_stats(&mut self) {
+        if !self.stats_dirty {
+            return;
+        }
+        let due = self
+            .last_stats_save
+            .map(|last| last.elapsed() >= Duration::from_secs(5))
+            .unwrap_or(true);
+        if due {
+            self.flush_stats();
+        }
+    }
+
+    fn export_stats(&mut self, cx: &mut Context<Self>) {
+        let now = unix_ms_now();
+        match write_export(&self.profile, &self.stats, now) {
+            Ok(path) => {
+                logging::info(format!("stats exported: {}", path.display()));
+                self.stats_message = Some(format!(
+                    "Статистика экспортирована: {} (дней: {}, событий: {})",
+                    path.display(),
+                    self.stats.days.len(),
+                    self.stats.total_blocked
+                ));
+            }
+            Err(err) => {
+                logging::error(format!("stats export failed: {err}"));
+                self.stats_message = Some(format!("Не удалось экспортировать статистику: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn import_stats(&mut self, cx: &mut Context<Self>) {
+        let typed = self
+            .stats_import_input
+            .read(cx)
+            .value()
+            .trim()
+            .trim_matches('"')
+            .to_owned();
+        let path = if typed.is_empty() {
+            match latest_export_path() {
+                Some(path) => path,
+                None => {
+                    self.stats_message = Some(format!(
+                        "Файл экспорта не найден в {}",
+                        exports_dir()
+                            .map(|dir| dir.display().to_string())
+                            .unwrap_or_else(|| "папке exports".to_owned())
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            PathBuf::from(typed)
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.stats_message =
+                    Some(format!("Не удалось прочитать {}: {err}", path.display()));
+                cx.notify();
+                return;
+            }
+        };
+        let export = match decode_export(&text) {
+            Ok(export) => export,
+            Err(err) => {
+                self.stats_message = Some(format!(
+                    "Не удалось импортировать {}: {err}",
+                    path.display()
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let imported_days = export.stats.days.len();
+        let imported_events = export.stats.total_blocked;
+        self.stats.merge_from(&export.stats);
+        self.stats_dirty = true;
+        self.flush_stats();
+        logging::info(format!(
+            "stats imported from {} (source computer: {}, days: {}, events: {}); local total: {}",
+            path.display(),
+            export.profile.computer_name,
+            imported_days,
+            imported_events,
+            self.stats.total_blocked
+        ));
+        self.stats_message = Some(format!(
+            "Импортировано из {} (ПК «{}»): дней — {}, событий — {}; всего в локальной базе: {}",
+            path.display(),
+            export.profile.computer_name,
+            imported_days,
+            imported_events,
+            self.stats.total_blocked
+        ));
+        cx.notify();
+    }
+
     // ------------------------------------------------------------------ Protection
 
     fn toggle_protection(&mut self, cx: &mut Context<Self>) {
@@ -568,6 +727,7 @@ impl AppView {
                             view.observe_event(&event);
                             view.store.record(event);
                         }
+                        view.maybe_save_stats();
                         cx.notify();
                     })
                     .is_err()
@@ -1059,6 +1219,7 @@ impl AppView {
             .child(self.nav_item(Section::Processes, "Процессы", cx))
             .child(self.nav_item(Section::Activity, "Активность", cx))
             .child(self.nav_item(Section::Analytics, "Аналитика", cx))
+            .child(self.nav_item(Section::Stats, "Статистика", cx))
             .child(self.nav_item(Section::Dns, "DNS", cx))
             .child(self.nav_item(Section::Settings, "Настройки", cx))
             .child(div().flex_1())
@@ -1072,6 +1233,7 @@ impl AppView {
             Section::Processes => self.view_processes(cx),
             Section::Activity => self.view_activity(cx),
             Section::Analytics => self.view_analytics(cx),
+            Section::Stats => self.view_stats(cx),
             Section::Dns => self.view_dns(cx),
             Section::Settings => self.view_settings(cx),
         };
@@ -1834,6 +1996,418 @@ impl AppView {
             .into_any_element()
     }
 
+    // ------------------------------------------------------------------ Statistics
+
+    fn view_stats(&self, cx: &mut Context<Self>) -> AnyElement {
+        let today = local_today_days();
+        let summary = self.stats.summary(self.stats_period, today);
+        let timeline = self.stats.daily_counts(today, 14);
+
+        let profile_rows = vec![
+            profile_line("Компьютер", self.profile.computer_name.clone()),
+            profile_line("Операционная система", self.profile.os_name.clone()),
+            profile_line("Архитектура", self.profile.architecture.clone()),
+            profile_line(
+                "Процессор",
+                format!(
+                    "{} · логических потоков: {}",
+                    self.profile.cpu, self.profile.cpu_logical_cores
+                ),
+            ),
+            profile_line(
+                "Оперативная память",
+                if self.profile.ram_total_mb > 0 {
+                    format!("{} МБ", self.profile.ram_total_mb)
+                } else {
+                    "—".to_owned()
+                },
+            ),
+            profile_line("ID профиля", self.profile.profile_id.clone()),
+            profile_line(
+                "Первый запуск",
+                format_datetime_utc_ms(self.profile.first_seen_ms),
+            ),
+            profile_line(
+                "Файл профиля",
+                profile_file_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "недоступен".to_owned()),
+            ),
+        ];
+
+        let period_buttons = div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(action_button(
+                "stats-period-day",
+                "День",
+                self.stats_period == StatsPeriod::Day,
+                true,
+                cx,
+                |this, _cx| {
+                    this.stats_period = StatsPeriod::Day;
+                },
+            ))
+            .child(action_button(
+                "stats-period-week",
+                "Неделя",
+                self.stats_period == StatsPeriod::Week,
+                true,
+                cx,
+                |this, _cx| {
+                    this.stats_period = StatsPeriod::Week;
+                },
+            ))
+            .child(action_button(
+                "stats-period-month",
+                "Месяц",
+                self.stats_period == StatsPeriod::Month,
+                true,
+                cx,
+                |this, _cx| {
+                    this.stats_period = StatsPeriod::Month;
+                },
+            ));
+
+        let max_host_count = summary
+            .hosts
+            .first()
+            .map(|item| item.count)
+            .unwrap_or(0)
+            .max(1);
+        let mut host_rows: Vec<AnyElement> = Vec::new();
+        if summary.hosts.is_empty() {
+            host_rows.push(muted("За выбранный период заблокированных запросов нет."));
+        }
+        for (index, host) in summary.hosts.iter().take(150).enumerate() {
+            let bar_width = ((host.count as f32 / max_host_count as f32) * 260.0).max(2.0);
+            let tracker_text = host
+                .tracker
+                .as_ref()
+                .map(|tracker| describe_tracker(Some(tracker)))
+                .unwrap_or_else(|| "трекер не определён".to_owned());
+            host_rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgb(PANEL_2))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .w(px(26.))
+                                    .child(format!("{}", index + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(host.host.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(rgb(BLOCK))
+                                    .child(host.count.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                div()
+                                    .h(px(6.))
+                                    .w(px(bar_width))
+                                    .flex_none()
+                                    .rounded(px(3.))
+                                    .bg(rgb(BLOCK)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(tracker_text),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let max_day_count = timeline
+            .iter()
+            .map(|(_, count)| *count)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut timeline_rows: Vec<AnyElement> = Vec::new();
+        for (date, count) in &timeline {
+            let bar_width = if *count == 0 {
+                2.0
+            } else {
+                ((*count as f32 / max_day_count as f32) * 360.0).max(2.0)
+            };
+            timeline_rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .w(px(92.))
+                            .child(date.clone()),
+                    )
+                    .child(
+                        div()
+                            .h(px(8.))
+                            .w(px(bar_width))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .bg(rgb(if *count == 0 { BORDER } else { ACCENT })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT))
+                            .child(count.to_string()),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let summary_text = format!(
+            "Период: {} ({}). Уникальных трекеров за период: {}, дней с блокировками: {}.",
+            self.stats_period.label(),
+            self.stats_period.description(),
+            summary.unique_hosts,
+            summary.active_days
+        );
+
+        let import_line: AnyElement = div()
+            .w(px(430.))
+            .child(Input::new(&self.stats_import_input).cleanable(false))
+            .into_any_element();
+        let data_path_text = exports_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|| "недоступна".to_owned());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(section_header(
+                "Статистика",
+                "Локальный профиль компьютера и дашборд заблокированных трекеров",
+            ))
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("Профиль устройства (хранится только локально)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Имя компьютера, ОС и характеристики железа определяются локально и сохраняются в profile.json. Данные никуда не отправляются."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w_full()
+                            .children(profile_rows),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child("Заблокированные трекеры"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(summary_text),
+                                    ),
+                            )
+                            .child(period_buttons),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_4()
+                            .w_full()
+                            .child(stat_card(
+                                "Заблокировано за период",
+                                summary.total_blocked.to_string(),
+                                BLOCK,
+                            ))
+                            .child(stat_card(
+                                "Уникальных трекеров",
+                                summary.unique_hosts.to_string(),
+                                WARN,
+                            ))
+                            .child(stat_card(
+                                "Всего за всё время",
+                                self.stats.total_blocked.to_string(),
+                                ACCENT,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .w_full()
+                            .children(host_rows),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("Заблокировано по дням (последние 14 дней)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .w_full()
+                            .children(timeline_rows),
+                    ),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("Экспорт и импорт статистики"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Экспорт сохраняет JSON с локальным профилем и всей статистикой по дням и хостам в папку exports. Импорт объединяет данные (счётчики по дням и хостам суммируются). Файлы в %LOCALAPPDATA%\\Trackbane не удаляются при удалении или переустановке Trackbane."),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Папка экспорта: {data_path_text}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(action_button(
+                                "stats-export",
+                                "Экспортировать статистику",
+                                true,
+                                true,
+                                cx,
+                                |this, cx| this.export_stats(cx),
+                            ))
+                            .child(action_button(
+                                "stats-open-exports",
+                                "Открыть папку экспорта",
+                                false,
+                                true,
+                                cx,
+                                |_this, _cx| {
+                                    if let Some(dir) = exports_dir() {
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        open_in_explorer(&dir);
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(import_line)
+                            .child(action_button(
+                                "stats-import",
+                                "Импортировать",
+                                false,
+                                true,
+                                cx,
+                                |this, cx| this.import_stats(cx),
+                            )),
+                    )
+                    .when(self.stats_message.is_some(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(WARN))
+                                .child(self.stats_message.clone().unwrap_or_default()),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     // ------------------------------------------------------------------ DNS
 
     fn view_dns(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2457,6 +3031,7 @@ impl Drop for AppView {
         logging::info(
             "application shutting down (window closed, installer Restart Manager, or OS session end)",
         );
+        self.flush_stats();
         if let Some(mut tray) = self.tray.take() {
             tray.shutdown();
         }
@@ -2899,4 +3474,47 @@ fn format_time_ms(timestamp_ms: u64) -> String {
     let seconds = (ms / 1_000) % 60;
     let millis = ms % 1_000;
     format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
+}
+
+fn format_datetime_utc_ms(timestamp_ms: u64) -> String {
+    let total_seconds = timestamp_ms / 1_000;
+    let days = (total_seconds / 86_400) as i64;
+    let time_of_day = total_seconds % 86_400;
+    let (year, month, day) = crate::stats::civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        time_of_day / 3_600,
+        (time_of_day % 3_600) / 60,
+        time_of_day % 60
+    )
+}
+
+fn profile_line(label: &'static str, value: String) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .px_3()
+        .py_1()
+        .rounded(px(6.))
+        .bg(rgb(PANEL_2))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .w(px(170.))
+                .flex_none()
+                .child(label),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(TEXT))
+                .flex_1()
+                .min_w_0()
+                .child(value),
+        )
+        .into_any_element()
 }
