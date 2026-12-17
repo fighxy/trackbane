@@ -58,7 +58,7 @@ pub fn generate_profile_id() -> String {
     let pid = u128::from(std::process::id());
     let mut state = nanos
         ^ (pid << 64)
-        ^ (u128::from(&nanos as *const u128 as usize) << 32)
+        ^ ((&nanos as *const u128 as usize) as u128) << 32
         ^ 0x9E37_79B9_7F4A_7C15;
     let mut out = String::with_capacity(32);
     for _ in 0..2 {
